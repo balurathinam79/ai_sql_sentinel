@@ -1,0 +1,1678 @@
+import os
+import sys
+import argparse
+import psycopg2
+from dotenv import load_dotenv
+from sentence_transformers import SentenceTransformer
+
+load_dotenv()
+
+# ── SECURITY: Read password from environment — never hardcode ─────────────────
+_PG_PASSWORD = os.getenv("PG_PASSWORD")
+if not _PG_PASSWORD or not _PG_PASSWORD.strip():
+    raise EnvironmentError(
+        "PG_PASSWORD is not set in .env.\n"
+        "Add PG_PASSWORD=<your_postgres_password> to your .env file."
+    )
+
+
+def connect_postgres():
+    """
+    Connect to PostgreSQL using environment variables.
+    Uses PG_PASSWORD from .env — no hardcoded password.
+    Reads PG_USER and PG_PASSWORD fresh from os.environ each call so that
+    --pg-user / --pg-password overrides applied at runtime take effect.
+    """
+    host = os.getenv("PG_HOST", "localhost")
+    sslmode = os.getenv("PG_SSLMODE", "disable" if host in ("localhost", "127.0.0.1") else "require")
+    password = os.getenv("PG_PASSWORD", _PG_PASSWORD)
+    try:
+        return psycopg2.connect(
+            host=host,
+            port=int(os.getenv("PG_PORT", "5432")),
+            database=os.getenv("PG_DATABASE", "opsinsights_kb"),
+            user=os.getenv("PG_USER", "opsinsights_admin"),
+            password=password,
+            sslmode=sslmode,
+        )
+    except psycopg2.Error as exc:
+        raise ConnectionError(
+            "PostgreSQL connection failed.\n"
+            f"Target: host={host} port={os.getenv('PG_PORT','5432')} "
+            f"db={os.getenv('PG_DATABASE','opsinsights_kb')} "
+            f"user={os.getenv('PG_USER','opsinsights_admin')} sslmode={sslmode}\n"
+            f"psycopg2: {exc.__class__.__name__}: {exc}"
+        ) from None
+
+
+def setup_vector_table(force=False):
+    """
+    Create the runbooks table.
+
+    SAFETY GUARD: If the table already has data, this function will NOT drop it
+    unless you explicitly pass --force on the command line.
+    This prevents accidentally wiping the knowledge base.
+    """
+    conn   = connect_postgres()
+    cursor = conn.cursor()
+
+    # Check if table already exists and has rows
+    cursor.execute("SELECT to_regclass('public.runbooks')")
+    exists = cursor.fetchone()[0] is not None
+    if exists and not force:
+        cursor.execute("SELECT COUNT(*) FROM runbooks")
+        count = cursor.fetchone()[0]
+        if count > 0:
+            conn.close()
+            print(
+                f"\n⚠️  Runbooks table already has {count} rows.\n"
+                "    Run with --force to drop and recreate it.\n"
+                "    WARNING: detect_issues.py will have no runbook guidance\n"
+                "    until re-insertion finishes."
+            )
+            sys.exit(0)
+
+    cursor.execute("CREATE EXTENSION IF NOT EXISTS vector")
+    cursor.execute("""
+        DO $$
+        BEGIN
+            IF EXISTS (SELECT 1 FROM pg_tables
+                       WHERE schemaname = 'public' AND tablename = 'runbooks') THEN
+                TRUNCATE TABLE runbooks RESTART IDENTITY;
+            END IF;
+        END $$;
+    """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS runbooks (
+            id         SERIAL PRIMARY KEY,
+            title      TEXT NOT NULL,
+            issue_type TEXT NOT NULL,
+            content    TEXT NOT NULL,
+            embedding  vector(384)
+        )
+    """)
+
+    pg_user = os.getenv("PG_USER", "opsinsights_admin")
+    cursor.execute(f"ALTER TABLE runbooks OWNER TO {pg_user}")
+    cursor.execute("REVOKE ALL ON TABLE runbooks FROM opsinsights_ro")
+    cursor.execute("GRANT ALL ON TABLE runbooks TO opsinsights_admin")
+    cursor.execute("GRANT SELECT ON TABLE runbooks TO opsinsights_ro")
+
+    conn.commit()
+    conn.close()
+    print("✅ Runbooks table created")
+    print("✅ Grants applied: opsinsights_ro → SELECT, opsinsights_admin → ALL")
+
+
+def get_runbooks():
+    """
+    Knowledge base runbooks — SQL Server AND PostgreSQL.
+
+    KEY DESIGN PRINCIPLES:
+    1. Symptom sections use the EXACT vocabulary detect_issues.py produces so
+       cosine similarity between detection signals and retrieval is tight.
+    2. issue_type values MATCH the mappings in both ISSUE_TYPE_TO_RUNBOOK_TYPE
+       (SQL Server) and PG_ISSUE_TYPE_TO_RUNBOOK_TYPE (PostgreSQL) in detect_issues.py.
+    3. PostgreSQL runbooks use PostgreSQL system view names, wait event types,
+       and configuration parameter names — never SQL Server terminology.
+    4. Each runbook has a Signal fingerprint that encodes the exact measurable
+       signals the detector surfaces, ensuring vector search retrieves it over
+       less-specific alternatives.
+    5. Severity and escalation paths are concrete so AI recommendations are
+       actionable, not generic.
+    """
+    return [
+
+        # ════════════════════════════════════════════════════════════════════
+        # SQL SERVER RUNBOOKS  (unchanged from original)
+        # ════════════════════════════════════════════════════════════════════
+
+        # ── job_performance ──────────────────────────────────────────────────
+        {
+            "title": "SQL Agent Job Slowdown — Triage and Resolution",
+            "issue_type": "job_performance",
+            "content": """
+Signal fingerprint (what detect_issues.py surfaces for this runbook):
+- pct_slower > 100% (current_duration_seconds > baseline_median_seconds * 2)
+- baseline_runs >= 10 (statistically stable baseline, not noise)
+- No plan_id change in QueryMetrics for this job (duration up, plan same)
+- No blocking_session_id > 0 in DMV snapshot
+
+Symptoms:
+- SQL Agent job ran significantly longer than its 30-day P50 median baseline.
+- pct_slower reported in incident (e.g., 250% slower = 3.5x duration).
+- Job completed successfully (status = Succeeded) — not a failure, just slow.
+- No query plan regression or blocking detected alongside the slowdown.
+
+Most likely causes (in order of frequency):
+1. Underlying data volume grew — job processes more rows than baseline captures.
+2. Index fragmentation on tables the job touches — logical reads increased.
+3. A competing job ran concurrently — CPU/IO shared during the same window.
+4. TempDB pressure — sort or hash spill to disk if memory grant insufficient.
+5. Statistics stale on a key table — row estimates wrong, suboptimal execution.
+
+Investigation steps (first 5 minutes):
+1. Identify which job STEP is slow:
+   SELECT step_name, duration_seconds FROM JobHistory WHERE job_name = '<n>'
+   AND run_date >= DATEADD(HOUR, -2, GETDATE()) ORDER BY run_date DESC;
+
+2. Check if competing jobs ran simultaneously:
+   SELECT job_name, run_date, duration_seconds FROM JobHistory
+   WHERE run_date BETWEEN <job_start> AND <job_end> AND job_name <> '<n>';
+
+3. Check index fragmentation for tables the job touches:
+   SELECT object_name(object_id), index_id, avg_fragmentation_in_percent
+   FROM sys.dm_db_index_physical_stats(DB_ID(), NULL, NULL, NULL, 'LIMITED')
+   WHERE avg_fragmentation_in_percent > 30;
+
+4. Check TempDB spill:
+   SELECT * FROM sys.dm_exec_query_stats
+   WHERE total_spills > 0 ORDER BY total_spills DESC;
+
+5. Check statistics age on key tables used by this job:
+   SELECT name, STATS_DATE(object_id, stats_id) AS stats_date
+   FROM sys.stats WHERE object_id = OBJECT_ID('<table>');
+
+Recommended actions (in order):
+1. If data volume grew: validate batch sizing; add/revise rowcount-based partitioning.
+2. If index fragmentation > 30%: EXEC sp_MSforeachtable 'ALTER INDEX ALL ON ? REBUILD'
+3. If TempDB spill: review memory grant hints; add indexes to avoid large sorts.
+4. If competing jobs overlap: stagger schedules; add resource governor pools.
+5. If statistics stale: UPDATE STATISTICS <table> WITH FULLSCAN.
+
+Severity and escalation:
+- pct_slower 100-300%: monitor; investigate next business day.
+- pct_slower > 300% or SLA breach: escalate to DBA lead within 1 hour.
+- Recurring pattern (same job flagged 3+ times in 7 days): systemic issue,
+  schedule capacity review.
+"""
+        },
+
+        # ── blocking ─────────────────────────────────────────────────────────
+        {
+            "title": "Blocking and Lock Contention — Active Session Triage",
+            "issue_type": "blocking",
+            "content": """
+Signal fingerprint (what detect_issues.py surfaces for this runbook):
+- blocking_session_id > 0 in sys.dm_exec_requests
+- wait_type LIKE 'LCK_M_%' (shared, exclusive, intent lock waits)
+- Multiple sessions with wait_time > 0 in DMV snapshot
+- program_name or login_name indicates ETL tool or reporting application
+
+Symptoms:
+- Real-time DMV snapshot shows active blocking chains.
+- Reports or queries timeout or run slowly only during specific windows.
+- LCK_M_S (shared lock) or LCK_M_X (exclusive lock) wait types present.
+- blocking_session_id traces back to a single "head blocker" session.
+
+Most likely causes:
+1. ETL MERGE/INSERT/DELETE holds locks on a fact table while reports read it.
+2. Long-running report holds a shared lock during data refresh.
+3. READ COMMITTED isolation allows reader/writer conflict.
+4. Missing index forces table scan, holding locks on all scanned pages longer.
+5. Implicit transaction left open by an application (forgot COMMIT/ROLLBACK).
+
+Investigation steps (first 3 minutes):
+1. Find the head blocker (the session blocking everything else):
+   SELECT session_id, blocking_session_id, wait_type, wait_time, command,
+          DB_NAME(database_id) AS db_name
+   FROM sys.dm_exec_requests
+   WHERE blocking_session_id <> 0 OR wait_type LIKE 'LCK_M_%'
+   ORDER BY wait_time DESC;
+
+2. Identify what the head blocker is running:
+   DBCC INPUTBUFFER(<blocking_session_id>);
+
+3. Check for open transactions:
+   SELECT session_id, open_transaction_count, login_name
+   FROM sys.dm_exec_sessions WHERE open_transaction_count > 0;
+
+4. Check isolation level on the database:
+   SELECT is_read_committed_snapshot_on FROM sys.databases WHERE name = DB_NAME();
+
+Recommended actions (in order):
+1. Immediate: if head blocker is a runaway query, KILL <session_id> (with DBA approval).
+2. Short-term: Enable RCSI to eliminate reader/writer blocking:
+   ALTER DATABASE <db> SET READ_COMMITTED_SNAPSHOT ON;
+3. Medium-term: Load fact tables via staging + partition switch to minimise lock duration.
+4. Medium-term: Review ETL — use smaller batch sizes with explicit COMMIT per batch.
+5. Long-term: Add missing indexes to reduce page-range lock scope.
+
+Escalation:
+- If KILL is needed during business hours: requires DBA lead approval.
+- If blocking chain grows > 10 sessions: escalate immediately — cascading failure risk.
+"""
+        },
+
+        # ── query_performance (plan regression) ──────────────────────────────
+        {
+            "title": "Query Plan Regression — Plan ID Changed, Duration Spiked",
+            "issue_type": "query_performance",
+            "content": """
+Signal fingerprint:
+- baseline_plan (plan_id) != current_plan (plan_id) for the same query_id
+- current_duration_ms > baseline_duration_ms * 2
+- current_plan_count = 1 (single new plan — not flapping)
+- Job duration increased alongside query regression
+
+Symptoms:
+- A specific query_id shows plan_id changed between baseline and current window.
+- Duration increase is correlated with the plan change (regression, not data growth).
+- Execution plan now shows table scans, nested loops on large tables, or key lookups
+  where index seeks existed before.
+
+Most likely causes:
+1. Statistics updated changed cardinality estimates — optimizer chose different path.
+2. Index added or dropped changed the optimizer's cost model.
+3. Recompilation after sp_recompile or plan cache eviction.
+4. Data distribution shifted — row estimates now wrong for a skewed column.
+
+Investigation steps:
+1. Confirm the plan change in Query Store:
+   SELECT plan_id, avg_duration, last_duration, query_id
+   FROM sys.query_store_plan WHERE query_id = <query_id> ORDER BY plan_id DESC;
+2. Compare plans visually using SSMS Query Store reports.
+3. Check statistics age at the time of plan change.
+4. Check for recent index changes.
+
+Recommended actions:
+1. Force the known-good plan immediately:
+   EXEC sp_query_store_force_plan @query_id = <qid>, @plan_id = <good_plan_id>;
+2. Investigate WHY the plan changed — don't force forever.
+3. If statistics drift: UPDATE STATISTICS <table> WITH FULLSCAN.
+4. Once root cause fixed, unforce the plan and monitor.
+"""
+        },
+
+        # ── query_performance (parameter sniffing) ───────────────────────────
+        {
+            "title": "Parameter Sniffing — Multiple Plan Variants, Variable Performance",
+            "issue_type": "query_performance",
+            "content": """
+Signal fingerprint:
+- current_plan_count > 1 for the same query_id (multiple plans in use)
+- Duration is highly variable: sometimes fast, sometimes very slow
+- baseline_plan_count = 1 but current_plan_count > 1
+
+Symptoms:
+- A stored procedure or query performs well for some inputs and catastrophically
+  for others.
+- Query Store shows multiple plans for the same query_id with wildly different durations.
+
+Most likely causes:
+1. Plan compiled for a small tenant/input; same plan used for a large tenant/input.
+2. After index rebuild, plan recompiled with an unrepresentative parameter value.
+
+Recommended actions:
+1. Add OPTIMIZE FOR UNKNOWN or WITH RECOMPILE to the proc.
+2. Split the procedure by input size range.
+3. For multi-tenant systems: add tenant-specific filtered statistics.
+4. Force the plan that works for the majority of inputs via Query Store.
+"""
+        },
+
+        # ── io_performance ────────────────────────────────────────────────────
+        {
+            "title": "High Logical Reads Spike — Table Scan Replacing Index Seek",
+            "issue_type": "io_performance",
+            "content": """
+Signal fingerprint:
+- current_duration_ms spiked with no plan_id change (same plan, more work)
+- PAGEIOLATCH_SH or PAGEIOLATCH_EX wait types in DMV snapshot
+- Job slowdown without blocking evidence
+
+Symptoms:
+- Logical reads for a query increased dramatically (10x or more typical).
+- PAGEIOLATCH_* wait types indicate buffer cache pressure or disk IO.
+- Execution plan shows clustered index scan or table scan on a large table.
+
+Most likely causes:
+1. Plan regression: optimizer choosing scan over seek (statistics stale).
+2. Implicit type conversion in WHERE clause prevents index seek.
+3. Index fragmentation > 50% on a key index.
+4. Table grew past tipping point where scan is chosen.
+
+Recommended actions:
+1. Check missing indexes via sys.dm_db_missing_index_details.
+2. Check fragmentation via sys.dm_db_index_physical_stats.
+3. Fix implicit type mismatches at the application or schema level.
+4. UPDATE STATISTICS <table> WITH FULLSCAN.
+5. If table growth is the root cause: partition; archive old rows.
+"""
+        },
+
+        # ── plan_regression ───────────────────────────────────────────────────
+        {
+            "title": "Execution Plan Regressed After Statistics Update",
+            "issue_type": "plan_regression",
+            "content": """
+Signal fingerprint:
+- plan_id changed AND duration increased (regression confirmed)
+- Incident timing correlates with a known statistics update or index maintenance window
+- current_plan_count = 1 (single new plan — not sniffing, a genuine replacement)
+
+Root cause distinction:
+- This runbook: stats update is the confirmed trigger for the plan change.
+- query_performance runbook: regression with unknown cause.
+
+Recommended actions:
+1. Immediate: force the last known-good plan:
+   EXEC sp_query_store_force_plan @query_id=<qid>, @plan_id=<good_plan_id>;
+2. If auto-stats triggered the regression: schedule manual FULLSCAN at controlled time.
+3. If stats are correct but plan is wrong: create a plan guide or use OPTION (USE PLAN).
+"""
+        },
+
+        # ── data_loading_contention ───────────────────────────────────────────
+        {
+            "title": "Reports Slow During Fact Table Refresh — ETL/Read Contention",
+            "issue_type": "data_loading_contention",
+            "content": """
+Signal fingerprint:
+- blocking_session_id > 0 AND wait_type LIKE 'LCK_M_%'
+- program_name shows both ETL tool and reporting application in DMV
+- Slowdown ONLY during known ETL refresh window
+
+Symptoms:
+- Reporting queries timeout or slow down only during the fact table load window.
+- DMV shows LCK_M_S or LCK_M_IX waits on the fact table.
+- ETL session is the head blocker; reporting sessions are blocked.
+
+Recommended fixes (in order of impact):
+1. Enable Read Committed Snapshot Isolation — eliminates reader/writer blocking:
+   ALTER DATABASE <YourDb> SET READ_COMMITTED_SNAPSHOT ON;
+2. Switch ETL to load-then-swap pattern (staging table + partition switch).
+3. Batch the ETL: commit every N rows (e.g., 10,000) to reduce lock duration.
+4. Move index REBUILD and statistics UPDATE to after the ETL.
+"""
+        },
+
+        # ── query_performance (data growth) ──────────────────────────────────
+        {
+            "title": "Batch Validation Slows with Historical Data Growth",
+            "issue_type": "query_performance",
+            "content": """
+Signal fingerprint:
+- Job pct_slower increases gradually over weeks/months (trend, not sudden spike)
+- current_duration_ms rising but plan_id unchanged (same plan, more work)
+- No blocking evidence; no plan change — purely data volume
+
+Symptoms:
+- A batch or validation job that once ran in minutes now takes tens of minutes.
+- Performance degrades progressively as history tables grow.
+
+Recommended actions:
+1. Add a watermark — only validate records since last run.
+2. Add a covering index on the date/ID predicate columns.
+3. Partition the history table; validate only the current partition.
+4. Archive old history to separate table; exclude from active scan.
+"""
+        },
+
+        # ── deadlock ─────────────────────────────────────────────────────────
+        {
+            "title": "Deadlock — Circular Lock Dependency Between Sessions",
+            "issue_type": "deadlock",
+            "content": """
+Signal fingerprint:
+- get_deadlock_evidence() returns rows from system_health ring buffer
+- Two spids in circular wait: spid_1 held lock spid_2 needed, vice versa
+- victim_process_id = session SQL Server killed (receives error 1205)
+- contested_object = table or index both sessions were fighting over
+
+Deadlock vs blocking (critical distinction):
+- Blocking: A waits for B. B eventually commits. Visible in live DMV.
+- Deadlock: A waits for B AND B waits for A simultaneously. SQL Server kills
+  one victim. NOT visible in live DMV — only in system_health ring buffer.
+  This is why you see error 1205 but find no blocking in the DMV.
+
+Most likely causes:
+1. Two transactions access the same tables in OPPOSITE order.
+2. Missing index forces table scan, holding locks on more pages than needed.
+3. Long transactions increasing collision probability.
+
+Recommended actions:
+1. Fix the table access order — make BOTH transactions access tables in the SAME sequence.
+2. Create missing index on contested_object to narrow lock scope to row level.
+3. Enable RCSI: ALTER DATABASE <db> SET READ_COMMITTED_SNAPSHOT ON;
+4. Break long transactions into smaller batches with explicit COMMIT per batch.
+
+Escalation:
+- Same deadlock pattern repeating daily: application code fix required.
+- If deadlock rate > 10/hour: treat as incident, not background noise.
+"""
+        },
+
+        # ── memory_pressure ───────────────────────────────────────────────────
+        {
+            "title": "Memory Grant Pressure — RESOURCE_SEMAPHORE Wait",
+            "issue_type": "memory_pressure",
+            "content": """
+Signal fingerprint:
+- wait_type = RESOURCE_SEMAPHORE or RESOURCE_SEMAPHORE_QUERY_COMPILE
+- cpu_time << total_elapsed_time (not working — just waiting for RAM)
+- requested_memory_kb >> granted_memory_kb OR granted_memory_kb IS NULL
+- server_memory_pct > 85% from OS ring buffer
+
+What RESOURCE_SEMAPHORE means:
+SQL Server pre-allocates memory before executing sorts, hash joins, and aggregations.
+If total pending requests exceed the server memory budget, sessions queue.
+The queued session IS NOT RUNNING — it has received zero CPU time.
+This is why: long elapsed_time + near-zero cpu_time = memory wait, not CPU work.
+
+Most likely causes:
+1. Stale statistics → wildly overestimated row count → query requests 10x more memory.
+2. Too many concurrent large queries competing for the grant pool.
+3. max server memory configured too low for the current workload.
+
+Recommended actions:
+1. Update statistics on tables in memory-heavy queries:
+   UPDATE STATISTICS <table> WITH FULLSCAN;
+2. If max server memory too low: increase it (leave 10-15% for OS).
+3. Cap grant for runaway query: OPTION (MAX_GRANT_PERCENT = 25).
+4. Use Resource Governor workload groups to limit memory per session class.
+
+Escalation:
+- available_physical_kb < 500MB: immediate escalation.
+- Memory waits persist > 30 minutes: investigate for runaway query or memory leak.
+"""
+        },
+
+        # ── cpu_pressure ──────────────────────────────────────────────────────
+        {
+            "title": "CPU Saturation — Server-Wide Throughput Degradation",
+            "issue_type": "cpu_pressure",
+            "content": """
+Signal fingerprint:
+- avg_sql_cpu_pct > 80% sustained across RING_BUFFER_SCHEDULER_MONITOR samples
+- wait_type = SOS_SCHEDULER_YIELD in active sessions
+- cpu_time ≈ total_elapsed_time (high — working hard, not waiting)
+- Multiple jobs slow simultaneously with no individual blocking or plan regression
+
+The three-way wait type distinction:
+  LCK_M_* wait → Lock contention. Session idle, waiting for lock release.
+  RESOURCE_SEMAPHORE → Memory starvation. Session idle, waiting for RAM grant.
+  SOS_SCHEDULER_YIELD + high CPU → CPU saturation. Session WORKING but overloaded.
+
+Most likely causes:
+1. Missing index on a high-frequency query — forces full table scan every execution.
+2. Sudden session surge — all sessions running simultaneously.
+3. Maintenance job (index rebuild, stats update) running during business hours.
+4. Plan regression switched a seek to a scan — CPU usage multiplied.
+
+Recommended actions:
+1. Kill or throttle the top CPU consumer (with DBA approval).
+2. Create missing index on the top-consuming query.
+3. Reschedule maintenance jobs to off-peak window.
+4. Force the good plan via Query Store if plan regression caused the scan.
+5. Set MAXDOP to prevent a single query monopolizing all CPU cores.
+
+Escalation:
+- avg_sql_cpu_pct > 90% sustained > 15 minutes: immediate escalation.
+- Multiple jobs SLA-breached simultaneously: server-level incident.
+"""
+        },
+
+        # ── cdc_log_pressure ──────────────────────────────────────────────────
+        {
+            "title": "CDC Log Scan Lag — WRITELOG Pressure and Log I/O Saturation",
+            "issue_type": "cdc_log_pressure",
+            "content": """
+Signal fingerprint (SQL Server):
+- issue_type = cdc_log_pressure (Detector 7)
+- scan_status IN ('STUCK_ACTIVE', 'STUCK_COMPLETED', 'IDLE_HOLDING')
+- duration_seconds > 300 AND command_count = 0 (scan open, processing nothing)
+- avg_write_ms > 5ms on log files from sys.dm_io_virtual_file_stats
+- WRITELOG wait type dominant across multiple sessions
+
+What CDC log scan lag is and why it cascades:
+SQL Server Change Data Capture reads committed transactions from the transaction log
+via sp_cdc_scan. When CDC stalls, it holds an open scan position preventing log
+truncation. The log grows, log writes become slower, and every session that commits
+must wait on WRITELOG. This is why CDC lag appears as a server-wide problem.
+
+Stuck scan signature (most important signal):
+  start_time set, end_time = NULL or stale, duration_seconds > 300, command_count = 0
+
+Most likely causes:
+1. CDC has fallen behind a large batch DML job — too many transactions at once.
+2. Log disk I/O throughput insufficient for combined DML + CDC read workload.
+3. CDC capture job is disabled, stopped, or erroring silently.
+4. Log file autogrowth events causing seek latency spikes.
+
+Recommended actions:
+1. Immediate — if scan is stuck, restart CDC capture:
+   EXEC sys.sp_cdc_stop_job 'capture';
+   EXEC sys.sp_cdc_start_job 'capture';
+
+2. Tune sp_cdc_scan to process larger batches:
+   EXEC sys.sp_cdc_change_job
+       @job_type='capture', @maxtrans=2000, @maxscans=20, @pollinginterval=5;
+
+3. If log write latency > 10ms: confirm log file is on a dedicated disk/LUN.
+
+4. Increase log backup frequency to enable faster log truncation.
+
+Escalation:
+- CDC latency > 30 minutes: escalate — downstream consumers will receive stale data.
+- Log write avg_write_ms > 10ms sustained: disk I/O incident, escalate to infrastructure.
+"""
+        },
+
+        # ── long_running_execution ────────────────────────────────────────────
+        {
+            "title": "Long-Running Execution — High-Risk Active Session Triage",
+            "issue_type": "long_running_execution",
+            "content": """
+Signal fingerprint:
+- issue_type = long_running_execution (Detector 8)
+- total_elapsed_time > 1,800,000ms (> 30 minutes) with at least one severity signal
+- severity = WARNING (score 3-4) or CRITICAL (score 5+)
+- reason_flags enumerate the exact signals: elapsed_gt_60m, blocking_other_sessions,
+  open_transaction, critical_wait_LCK_M_X, high_logical_reads, high_cpu_time
+- is_blocking_others = 1 means this session is cascading to other sessions
+- sql_text_prefix shows the first 120 chars of the executing statement
+
+Severity scoring model (additive):
+  elapsed > 60 min              +3
+  blocking_session_id > 0       +2  (being blocked)
+  is_blocking_others = 1        +2  (blocking others — cascade risk)
+  open_transaction_count > 0    +2  (holding locks)
+  Critical wait (LCK_M_X, RESOURCE_SEMAPHORE, WRITELOG, ASYNC_IO_COMPLETION) +2
+  Elevated wait (PAGEIOLATCH_*, CXPACKET, THREADPOOL) +1
+  logical_reads > 10M           +1
+  cpu_time > 5 min              +1
+  Maintenance command penalty   -2  (raise bar for BACKUP/DBCC/ALTER INDEX)
+
+Recommended immediate actions (decision tree):
+IF is_blocking_others = 1 AND business impact confirmed:
+  → KILL <session_id> (requires DBA approval)
+
+IF open_transaction_count > 0 AND session is idle (status='sleeping'):
+  → KILL <session_id> to release locks
+  → Check application for missing COMMIT/ROLLBACK
+
+IF wait_type = RESOURCE_SEMAPHORE:
+  → Do NOT kill — session will eventually get its grant or error out
+  → Check stale statistics
+
+IF high cpu_time + high logical_reads (runaway scan):
+  → Create missing index
+  → Force a better plan via Query Store if plan regression confirmed
+
+Escalation:
+- is_blocking_others = 1 AND blocking > 10 sessions: immediate DBA intervention
+- elapsed > 2 hours with open transaction: escalate — log truncation risk
+"""
+        },
+
+        # ── tempdb_pressure ───────────────────────────────────────────────────
+        {
+            "title": "tempdb Pressure — Spills, Version Store Exhaustion, and Allocation Contention",
+            "issue_type": "tempdb_pressure",
+            "content": """
+Signal fingerprint:
+- issue_type = tempdb_pressure (Detector 10)
+- Signal A: session total_tempdb_mb >= 500 (sort/hash spill to tempdb)
+  AND/OR version_store_mb >= 10,000 (version store approaching exhaustion)
+- Signal B: wait_type IN ('PAGELATCH_EX','PAGELATCH_UP') AND wait_resource LIKE '2:%'
+  with >= 3 concurrent waiters (tempdb allocation page contention)
+- Presentation: every query slows simultaneously, CPU is moderate, no blocking chain
+
+THREE DISTINCT SCENARIOS:
+
+SCENARIO 1 — Sort/Hash Spill (Signal A: session_tempdb_mb >= 500):
+A sort, hash-join, or aggregation operator spills to tempdb because its memory
+grant was too small for the actual data volume.
+Root causes: stale statistics, parameter sniffing, missing index.
+Fix: UPDATE STATISTICS; CREATE INDEX; OPTION(OPTIMIZE FOR UNKNOWN).
+
+SCENARIO 2 — Version Store Exhaustion (version_store_mb >= 10,000):
+A long-running transaction prevents version cleanup under RCSI/snapshot isolation.
+Fix: Find and kill the blocking transaction:
+  SELECT session_id, elapsed_time_seconds, transaction_begin_time
+  FROM sys.dm_tran_active_snapshot_database_transactions ORDER BY elapsed_time_seconds DESC;
+
+SCENARIO 3 — Allocation Page Contention (PAGELATCH on '2:*'):
+Many sessions simultaneously creating temp objects serialise through PFS/GAM pages.
+IMPORTANT: PAGELATCH (no 'IO') = allocation contention. Different from PAGEIOLATCH.
+Fix: Add tempdb data files — one per CPU core, up to 8, all equal size.
+
+Escalation:
+- tempdb data files full (free_mb = 0): immediate escalation.
+- version_store_mb growing unbounded: escalate to DBA lead.
+- PAGELATCH not resolved after adding files: application-level changes required.
+"""
+        },
+
+        # ════════════════════════════════════════════════════════════════════
+        # POSTGRESQL RUNBOOKS
+        # These use PostgreSQL system view names, wait event types, and
+        # configuration parameters. Never mention SQL Server tools.
+        # issue_type values match PG_ISSUE_TYPE_TO_RUNBOOK_TYPE in detect_issues.py.
+        # ════════════════════════════════════════════════════════════════════
+
+        # ── wal_replication (PostgreSQL D7 — WAL replication lag) ────────────
+        {
+            "title": "WAL Replication Lag — Replica Falling Behind or Inactive Slot",
+            "issue_type": "wal_replication",
+            "content": """
+Signal fingerprint (what detect_issues.py surfaces for this runbook):
+- issue_type = cdc_log_pressure with job_name = WAL_REPLICATION_LAG (PostgreSQL D7)
+- max_lag_bytes > 1,073,741,824 (1 GB) from pg_stat_replication.replay_lag
+- max_lag_seconds > 300 (replica more than 5 minutes behind)
+- inactive_slots > 0 from pg_replication_slots WHERE active = false
+- has_sync_replica = True AND lag > 30s (primary commits blocked waiting for ACK)
+
+What WAL replication lag is and why it matters:
+PostgreSQL streaming replication ships WAL (Write-Ahead Log) from primary to replicas.
+When a replica falls behind:
+  - Queries against the replica return stale data
+  - If has_sync_replica=True, EVERY primary commit blocks until the replica acknowledges
+  - Inactive replication slots retain WAL files on disk indefinitely — disk fill risk
+
+Inactive slot is the most dangerous signal:
+  An inactive replication slot means a replica disconnected but the slot was not dropped.
+  PostgreSQL must retain ALL WAL generated since the slot's restart_lsn — even weeks of it.
+  This can fill the entire pg_wal directory and crash the primary server.
+
+Most likely causes:
+1. Replica server overloaded — cannot apply WAL fast enough.
+2. Network bandwidth insufficient between primary and replica.
+3. Replica disconnected (maintenance, crash) but slot not cleaned up.
+4. Synchronous replica lagging — primary commits waiting for ACK on every transaction.
+5. Very high write volume on primary — replica always catching up.
+
+Investigation steps (run on primary):
+1. Check replication lag per replica:
+   SELECT application_name, client_addr, state, sync_state,
+          pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn) AS lag_bytes,
+          replay_lag
+   FROM pg_stat_replication;
+
+2. Check replication slots — CRITICAL for inactive slots:
+   SELECT slot_name, active, restart_lsn,
+          pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn) AS retained_bytes
+   FROM pg_replication_slots
+   ORDER BY retained_bytes DESC NULLS LAST;
+
+3. Check WAL directory size:
+   SELECT pg_size_pretty(sum(size)) FROM pg_ls_waldir();
+
+4. Check synchronous_standby_names if has_sync_replica=True:
+   SHOW synchronous_standby_names;
+
+Recommended actions:
+1. IMMEDIATE — If inactive slot retaining > 1 GB WAL and replica is gone:
+   SELECT pg_drop_replication_slot('<slot_name>');
+   (This is safe ONLY if the replica is confirmed gone. Dropping an active slot
+    will disconnect the replica immediately.)
+
+2. If replica is lagging but connected:
+   - Check replica server load: top, iostat on the replica host
+   - Reduce wal_sender_timeout if network is slow
+   - Check for long-running queries on replica blocking WAL application:
+     SELECT pid, query, state FROM pg_stat_activity WHERE wait_event_type='Lock';
+
+3. If synchronous replica blocking commits:
+   - Temporarily switch to asynchronous until replica catches up:
+     ALTER SYSTEM SET synchronous_standby_names = '';
+     SELECT pg_reload_conf();
+   - Investigate replica health before re-enabling synchronous replication
+
+4. If high write volume causing persistent lag:
+   - Increase wal_keep_size to buffer more WAL for slow replicas
+   - Consider asynchronous replication for non-critical replicas
+   - Review write workload: EXPLAIN ANALYZE on top write queries
+
+5. Monitor recovery progress on replica:
+   SELECT pg_is_in_recovery(), pg_last_wal_receive_lsn(),
+          pg_last_wal_replay_lsn(),
+          pg_wal_lsn_diff(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn())
+          AS replay_lag_bytes
+   FROM pg_stat_wal_receiver;
+
+Escalation:
+- retained_wal_bytes > 10 GB on any slot: CRITICAL — disk fill imminent.
+  Drop inactive slots or ensure replica reconnects within 30 minutes.
+- Synchronous replica lag > 5 minutes: primary throughput severely impacted.
+  Switch to async immediately; escalate replica health investigation.
+- max_lag_seconds > 3600 (1 hour): replica effectively useless for reads.
+  Investigate replica server health urgently.
+"""
+        },
+
+        # ── pg_memory_pressure (PostgreSQL D5 — memory pressure) ─────────────
+        {
+            "title": "PostgreSQL Memory Pressure — bgwriter Saturation and shared_buffers",
+            "issue_type": "pg_memory_pressure",
+            "content": """
+Signal fingerprint (what detect_issues.py surfaces for this runbook):
+- issue_type = memory_pressure with engine = postgresql (PostgreSQL D5)
+- memory_pressure_level IN ('MODERATE', 'HIGH', 'SEVERE') from pg_stat_bgwriter
+- maxwritten_clean > 0 (bgwriter could not flush dirty buffers fast enough)
+- buffers_backend_fsync > 0 (SEVERE: backends doing their own fsync)
+- Sessions in BufferPin or IO wait state in pg_stat_activity
+
+PostgreSQL memory model (how this differs from SQL Server):
+PostgreSQL does NOT have RESOURCE_SEMAPHORE or memory grants.
+Memory pressure in PostgreSQL manifests through the bgwriter process
+and the shared_buffers pool:
+  - shared_buffers: PostgreSQL's buffer pool. Dirty pages are flushed by bgwriter.
+  - If bgwriter cannot flush fast enough → maxwritten_clean increments
+  - If backends must flush their own dirty pages → buffers_backend_fsync increments
+  - Both signals indicate shared_buffers is undersized relative to the write rate.
+
+Signal severity interpretation:
+  maxwritten_clean > 0   → bgwriter is struggling. Investigate.
+  maxwritten_clean > 100 → Significant pressure. Tune bgwriter or increase shared_buffers.
+  buffers_backend_fsync > 0 → SEVERE. Backends are stalling to do I/O synchronously.
+                              This blocks query execution. Fix immediately.
+
+Most likely causes:
+1. shared_buffers too small for the working set — dirty pages evicted before flushed.
+2. bgwriter_lru_maxpages too low — bgwriter not flushing enough pages per sweep.
+3. Checkpoint interval too long — all dirty pages written in one burst at checkpoint.
+4. Disk I/O throughput insufficient for the write rate (storage bottleneck).
+5. work_mem too high — combined with many sessions, exhausts OS page cache.
+
+Investigation steps:
+1. Check current bgwriter stats:
+   SELECT buffers_clean, maxwritten_clean, buffers_backend,
+          buffers_backend_fsync, buffers_checkpoint, buffers_alloc
+   FROM pg_stat_bgwriter;
+
+2. Check shared_buffers and related settings:
+   SHOW shared_buffers;
+   SHOW work_mem;
+   SHOW checkpoint_completion_target;
+   SHOW bgwriter_lru_maxpages;
+
+3. Find sessions in I/O wait (BufferPin = waiting for another backend to release a buffer):
+   SELECT pid, wait_event_type, wait_event, state, query
+   FROM pg_stat_activity
+   WHERE wait_event_type IN ('BufferPin', 'IO')
+     AND state = 'active'
+   ORDER BY query_start;
+
+4. Check if checkpoint is the bottleneck (look for checkpoint bursts):
+   SELECT checkpoints_timed, checkpoints_req, buffers_checkpoint,
+          checkpoint_write_time, checkpoint_sync_time
+   FROM pg_stat_bgwriter;
+   (checkpoints_req >> checkpoints_timed = checkpoints forced by write volume, not schedule)
+
+5. Check disk I/O utilization on the data directory:
+   -- On Linux: iostat -x 1 10  (check %util for the data disk)
+
+Recommended actions (in order):
+1. If buffers_backend_fsync > 0 (CRITICAL — do this first):
+   a. Increase shared_buffers (requires restart):
+      ALTER SYSTEM SET shared_buffers = '4GB';  -- typically 25-40% of total RAM
+      -- Then restart PostgreSQL
+   b. Ensure checkpoint_completion_target is high enough to spread checkpoint I/O:
+      ALTER SYSTEM SET checkpoint_completion_target = 0.9;
+      SELECT pg_reload_conf();
+
+2. If maxwritten_clean > 100 (bgwriter struggling):
+   a. Increase bgwriter_lru_maxpages to let bgwriter flush more per sweep:
+      ALTER SYSTEM SET bgwriter_lru_maxpages = 200;  -- default 100
+      SELECT pg_reload_conf();  -- no restart needed
+   b. Decrease bgwriter_delay to run bgwriter more frequently:
+      ALTER SYSTEM SET bgwriter_delay = 100;  -- default 200ms
+      SELECT pg_reload_conf();
+
+3. If effective_cache_size is not set correctly (affects query planner decisions):
+   ALTER SYSTEM SET effective_cache_size = '12GB';  -- typically 50-75% of RAM
+   SELECT pg_reload_conf();
+
+4. If work_mem is too high (multiplied by connections = RAM exhaustion):
+   ALTER SYSTEM SET work_mem = '64MB';  -- reduce if sessions > 100
+   SELECT pg_reload_conf();
+
+5. If disk I/O is the bottleneck: upgrade storage tier or distribute data across disks.
+
+Escalation:
+- buffers_backend_fsync rising continuously: storage or configuration crisis.
+  Escalate to infrastructure — disk health check required.
+- Sessions queuing in BufferPin for > 5 minutes: shared_buffers emergency resize needed.
+- System OOM killer active (check /var/log/syslog): add RAM or reduce work_mem urgently.
+"""
+        },
+
+        # ── pg_cpu_pressure (PostgreSQL D6 — CPU pressure) ───────────────────
+        {
+            "title": "PostgreSQL CPU Pressure — Active Sessions and Autovacuum Saturation",
+            "issue_type": "pg_cpu_pressure",
+            "content": """
+Signal fingerprint (what detect_issues.py surfaces for this runbook):
+- issue_type = cpu_pressure with engine = postgresql (PostgreSQL D6)
+- active_sessions > 10 (sessions in active state with no wait event = on CPU)
+- autovacuum_workers > 3 (autovacuum consuming CPU for table maintenance)
+- cpu_inference = 'indirect' (PostgreSQL does not expose per-server CPU % via system views)
+- Source: pg_stat_activity WHERE state='active' AND wait_event IS NULL
+
+PostgreSQL CPU model (how this differs from SQL Server):
+PostgreSQL does NOT have SOS_SCHEDULER_YIELD, CPU ring buffer, or avg_sql_cpu_pct.
+CPU pressure is inferred from two signals:
+  1. active_sessions: sessions actively running (no wait event = on CPU).
+     Many such sessions simultaneously = server-wide CPU contention.
+  2. autovacuum_worker_count: autovacuum is the PRIMARY PostgreSQL CPU consumer
+     during table maintenance. High autovacuum activity often surprises teams.
+
+The two CPU pressure scenarios (different fixes):
+
+SCENARIO 1 — Query CPU saturation (active_sessions >> normal):
+Many queries running simultaneously, each consuming CPU.
+Often caused by a missing index triggering sequential scans.
+Signal: active_sessions count high, autovacuum_workers low or normal.
+
+SCENARIO 2 — Autovacuum CPU saturation (autovacuum_workers > 3):
+Autovacuum is running intensively to process dead tuples from high-churn tables.
+Often caused by high UPDATE/DELETE volume without adequate autovacuum tuning.
+Signal: autovacuum_workers count high, backend_type = 'autovacuum worker' in pg_stat_activity.
+
+Investigation steps:
+1. Find top CPU consumers right now:
+   SELECT pid, usename, application_name, state, wait_event,
+          now() - query_start AS elapsed,
+          LEFT(query, 120) AS query_text
+   FROM pg_stat_activity
+   WHERE state = 'active' AND wait_event IS NULL
+     AND backend_type = 'client backend'
+   ORDER BY query_start ASC;
+
+2. Find top queries by total CPU time (requires pg_stat_statements):
+   SELECT LEFT(query, 120) AS query_text,
+          calls, total_exec_time, mean_exec_time,
+          stddev_exec_time,
+          total_exec_time / calls AS avg_time
+   FROM pg_stat_statements
+   WHERE calls > 10
+   ORDER BY total_exec_time DESC
+   LIMIT 10;
+
+3. Check autovacuum activity and which tables it is processing:
+   SELECT pid, wait_event_type, wait_event,
+          now() - query_start AS elapsed,
+          LEFT(query, 100) AS vacuum_target
+   FROM pg_stat_activity
+   WHERE backend_type = 'autovacuum worker';
+
+4. Find tables accumulating dead tuples (driving autovacuum):
+   SELECT schemaname, relname, n_dead_tup, n_live_tup,
+          n_dead_tup::float / NULLIF(n_live_tup, 0) AS dead_ratio,
+          last_autovacuum, last_autoanalyze
+   FROM pg_stat_user_tables
+   WHERE n_dead_tup > 10000
+   ORDER BY n_dead_tup DESC
+   LIMIT 20;
+
+5. Check for missing indexes on tables in slow queries (seq scan signal):
+   SELECT schemaname, relname, seq_scan, idx_scan,
+          seq_scan - idx_scan AS scan_advantage
+   FROM pg_stat_user_tables
+   WHERE seq_scan > idx_scan
+     AND n_live_tup > 10000
+   ORDER BY seq_scan DESC
+   LIMIT 10;
+
+Recommended actions for SCENARIO 1 (query CPU saturation):
+1. For the top CPU-consuming queries:
+   EXPLAIN (ANALYZE, BUFFERS) <query>;
+   Look for: Seq Scan on large tables, Hash Join with large row estimates, Sort operations.
+
+2. Create index on the most-scanned tables:
+   CREATE INDEX CONCURRENTLY idx_<table>_<col> ON <table> (<col>);
+   (CONCURRENTLY = no table lock; safe in production)
+
+3. VACUUM ANALYZE on tables with stale statistics:
+   VACUUM ANALYZE <table>;
+
+4. If a specific query is consuming 80%+ of CPU: pg_cancel_backend(pid) to cancel it,
+   or pg_terminate_backend(pid) to terminate the session.
+   Fix the root cause before it returns.
+
+Recommended actions for SCENARIO 2 (autovacuum CPU saturation):
+1. Immediately reduce autovacuum cost delay for aggressive tables to let
+   autovacuum finish faster (paradoxically: lower delay = faster vacuum = less total time):
+   ALTER TABLE <high_churn_table> SET (autovacuum_vacuum_cost_delay = 2);
+
+2. Run manual VACUUM ANALYZE to help autovacuum catch up:
+   VACUUM ANALYZE <table>;
+
+3. If autovacuum is consistently overwhelmed, tune globally:
+   ALTER SYSTEM SET autovacuum_max_workers = 5;  -- default 3; increase for high-churn
+   ALTER SYSTEM SET autovacuum_vacuum_cost_delay = 2;  -- default 20ms; lower = faster
+   SELECT pg_reload_conf();
+
+4. Identify and fix the source of dead tuple accumulation:
+   - High UPDATE/DELETE rate without VACUUM → dead tuple buildup
+   - Ensure autovacuum is not being manually disabled on high-churn tables
+
+5. For tables with very high churn (ORDER tracking, event logs), set aggressive thresholds:
+   ALTER TABLE <table> SET (
+     autovacuum_vacuum_scale_factor = 0.01,  -- vacuum when 1% dead (default 20%)
+     autovacuum_analyze_scale_factor = 0.005  -- analyze when 0.5% changed
+   );
+
+Escalation:
+- active_sessions > 50 with no wait events: connection pool exhaustion risk.
+  Check max_connections and consider PgBouncer.
+- autovacuum_workers maxed out AND table bloat growing: manual VACUUM required urgently.
+- pg_terminate_backend calls failing (sessions cannot be terminated): escalate to DBA lead.
+"""
+        },
+
+        # ── pg_query_performance (PostgreSQL D9 — query intelligence) ─────────
+        {
+            "title": "PostgreSQL Query Intelligence — Missing Indexes, Seq Scans, Plan Instability",
+            "issue_type": "pg_query_performance",
+            "content": """
+Signal fingerprint (what detect_issues.py surfaces for this runbook):
+- issue_type = query_intelligence with engine = postgresql (PostgreSQL D9)
+- Signal A (missing_indexes): tables with seq_scan >> index_scan AND n_live_tup > 10000
+  — table is being fully scanned on every query, no index is being used
+- Signal B (unused_indexes): indexes with idx_scan = 0 and size > 8KB
+  — indexes consuming space and write overhead but never read
+- Signal C (plan_instability): queries in pg_stat_statements with
+  stddev_exec_time / mean_exec_time > 2 AND calls > 5 AND mean_exec_time > 1000ms
+  — high variance = unstable plans, parameter sensitivity, or data skew
+- Signal D (top_resource): pg_stat_statements ordered by total_exec_time
+  — the queries responsible for the most cumulative work
+
+PostgreSQL query intelligence signals (analogues to SQL Server):
+  SQL Server missing index DMV     →  PostgreSQL seq_scan ratio (pg_stat_user_tables)
+  SQL Server plan instability DMV  →  PostgreSQL CV (stddev/mean) in pg_stat_statements
+  SQL Server top resource queries  →  PostgreSQL total_exec_time in pg_stat_statements
+  SQL Server unused index DMV      →  PostgreSQL idx_scan = 0 in pg_stat_user_indexes
+
+Investigation steps:
+1. Find tables with excessive sequential scans (missing index candidates):
+   SELECT schemaname, relname, seq_scan, idx_scan,
+          n_live_tup AS estimated_rows,
+          pg_size_pretty(pg_total_relation_size(relid)) AS table_size
+   FROM pg_stat_user_tables
+   WHERE seq_scan > 100
+     AND n_live_tup > 10000
+     AND (seq_scan + COALESCE(idx_scan, 0)) > 0
+   ORDER BY seq_scan * n_live_tup DESC
+   LIMIT 10;
+
+2. Find unused indexes wasting write overhead:
+   SELECT schemaname, tablename, indexname,
+          pg_size_pretty(pg_relation_size(indexrelid)) AS index_size,
+          idx_scan AS times_used
+   FROM pg_stat_user_indexes
+   WHERE idx_scan = 0
+     AND NOT EXISTS (
+       SELECT 1 FROM pg_index i
+       WHERE i.indexrelid = pg_stat_user_indexes.indexrelid
+         AND (i.indisprimary OR i.indisunique)
+     )
+   ORDER BY pg_relation_size(indexrelid) DESC;
+
+3. Find queries with high execution time variance (plan instability):
+   SELECT LEFT(query, 200) AS query_text,
+          calls, mean_exec_time, stddev_exec_time,
+          ROUND((stddev_exec_time / NULLIF(mean_exec_time, 0))::numeric, 2) AS cv,
+          max_exec_time, min_exec_time
+   FROM pg_stat_statements
+   WHERE calls > 5
+     AND mean_exec_time > 1000
+     AND stddev_exec_time / NULLIF(mean_exec_time, 0) > 2
+   ORDER BY stddev_exec_time DESC
+   LIMIT 10;
+
+4. Find top queries by cumulative resource consumption:
+   SELECT LEFT(query, 200) AS query_text,
+          calls,
+          round(total_exec_time::numeric, 2) AS total_ms,
+          round(mean_exec_time::numeric, 2) AS avg_ms,
+          shared_blks_read + shared_blks_written AS total_blks,
+          temp_blks_read + temp_blks_written AS temp_blocks
+   FROM pg_stat_statements
+   WHERE calls > 5
+   ORDER BY total_exec_time DESC
+   LIMIT 10;
+
+5. EXPLAIN the top offending queries to see the actual plan:
+   EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT) <query>;
+   Look for: Seq Scan on large tables, Sort without index, Hash Join with large rows.
+
+Recommended actions:
+1. For tables with high seq_scan and large n_live_tup:
+   a. Run EXPLAIN (ANALYZE, BUFFERS) on the most common queries hitting that table.
+   b. If a filter column has no index: CREATE INDEX CONCURRENTLY:
+      CREATE INDEX CONCURRENTLY idx_<table>_<col> ON <table> (<col>);
+      (CONCURRENTLY = no lock; safe in production; takes longer but preferred)
+   c. For queries with multiple filter columns: create a multi-column index
+      with the most selective column first.
+
+2. For queries with high variance (cv > 2):
+   a. Run EXPLAIN (ANALYZE, BUFFERS) with different input values to see plan changes.
+   b. If plan changes with data distribution (common in range queries):
+      - Add statistics on correlated columns:
+        CREATE STATISTICS stats_<table>_<col1>_<col2> ON col1, col2 FROM <table>;
+      - Run ANALYZE <table>; to refresh the statistics.
+   c. For highly skewed columns, create partial indexes for the common case:
+      CREATE INDEX idx_<table>_active ON <table> (status) WHERE status = 'ACTIVE';
+
+3. For high-cost unused indexes (Signal B from index_pressure.py scoring):
+   a. ALWAYS verify statistics age first — idx_scan=0 is only reliable
+      evidence when stats have accumulated >= 3 days since last reset:
+      SELECT stats_reset FROM pg_stat_bgwriter;
+      If stats_reset < 3 days ago, wait. Evidence is incomplete.
+   b. Safe: rename the index for one release cycle to verify no application
+      references it by hint or explicit name, then drop when confirmed safe.
+   c. DROP INDEX CONCURRENTLY idx_<n>;
+      (CONCURRENTLY = no table lock; safe in production; takes longer)
+   d. Never drop indexes backing PRIMARY KEY or UNIQUE constraints.
+   e. Work in confidence_score order: largest index + highest write_overhead first.
+4. Run VACUUM ANALYZE after any schema changes to refresh statistics:
+   VACUUM ANALYZE <table>;
+
+5. Reset pg_stat_statements after making changes to confirm improvement:
+   SELECT pg_stat_statements_reset();
+   -- Wait for the query to accumulate calls, then re-evaluate
+
+Escalation:
+- Table with 0 index scans and > 1 million rows: architectural review required.
+  A full sequential scan on a million-row table on every query is unsustainable.
+- cv > 10 on a critical query: parameter sensitivity may require application-level
+  query rewriting or per-tenant routing. Escalate to development team.
+- pg_stat_statements not installed: install it and restart before investigating further.
+  Without it, signals C and D are unavailable.
+"""
+        },
+
+        # ── pg_temp_pressure (PostgreSQL D10 — temp space pressure) ──────────
+        {
+            "title": "PostgreSQL Temporary Space Pressure — work_mem Spills to Disk",
+            "issue_type": "pg_temp_pressure",
+            "content": """
+Signal fingerprint (what detect_issues.py surfaces for this runbook):
+- issue_type = tempdb_pressure with engine = postgresql (PostgreSQL D10)
+- Sessions with temp_bytes > 0 in pg_stat_activity (actual disk spills happening)
+- total temp_bytes across databases from pg_stat_database
+- work_mem setting retrieved from pg_settings
+- version_store_mb mapped to total_temp_bytes // (1024*1024) for compatibility
+
+PostgreSQL temporary space model (how this differs from SQL Server):
+PostgreSQL does NOT have tempdb, version stores, or allocation page contention.
+Temporary space pressure occurs when:
+  1. A sort, hash join, or aggregation operator needs more RAM than work_mem allows.
+     PostgreSQL writes temporary files to the OS temp directory (base/pgsql_tmp/).
+     These temp files slow the query significantly (disk vs RAM).
+  2. temp_file_limit is too small, causing queries to fail instead of spill.
+
+This is equivalent to SQL Server's Sort/Hash Spill scenario (Scenario 1 from the
+tempdb runbook), but with completely different configuration parameters.
+
+There is NO equivalent to SQL Server's version store or allocation page contention
+in PostgreSQL — those signals do not apply here.
+
+Investigation steps:
+1. Find sessions currently creating temp files:
+   SELECT pid, usename, application_name, state,
+          now() - query_start AS elapsed,
+          LEFT(query, 120) AS query_text
+   FROM pg_stat_activity
+   WHERE state IN ('active', 'idle in transaction')
+     AND backend_type = 'client backend'
+   ORDER BY query_start ASC;
+
+2. Find databases with significant temp file usage:
+   SELECT datname, temp_files, temp_bytes,
+          pg_size_pretty(temp_bytes) AS temp_size
+   FROM pg_stat_database
+   WHERE temp_bytes > 0
+   ORDER BY temp_bytes DESC;
+
+3. Find queries that historically create the most temp files (requires pg_stat_statements):
+   SELECT LEFT(query, 200) AS query_text,
+          calls,
+          temp_blks_read + temp_blks_written AS temp_blocks,
+          (temp_blks_read + temp_blks_written) / calls AS temp_blocks_per_call
+   FROM pg_stat_statements
+   WHERE (temp_blks_read + temp_blks_written) > 0
+     AND calls > 1
+   ORDER BY temp_blocks DESC
+   LIMIT 10;
+
+4. Check current work_mem and temp_file_limit settings:
+   SHOW work_mem;
+   SHOW temp_file_limit;
+   SHOW max_connections;
+
+5. EXPLAIN the spilling query to see the memory-intensive operations:
+   EXPLAIN (ANALYZE, BUFFERS) <query>;
+   Look for: Sort Method: external merge (this means spilling to disk)
+             Batches: N (> 1 in HashAggregate or Hash Join = spilling)
+
+Recommended actions:
+1. If the query shows "Sort Method: external merge" or "Batches > 1":
+   a. Try increasing work_mem for this specific session before running the query:
+      SET work_mem = '256MB';  -- applies to this session only
+      EXPLAIN (ANALYZE, BUFFERS) <query>;
+      -- If sort method changes to 'quicksort' and batches = 1, work_mem is the fix
+
+   b. If the fix works, increase it globally (with caution — multiplied by connections):
+      ALTER SYSTEM SET work_mem = '128MB';  -- conservative default is 4MB
+      SELECT pg_reload_conf();
+      -- WARNING: 100 connections × 128MB = 12.8GB. Ensure total RAM can support this.
+
+2. If work_mem increase is not possible (too many connections):
+   a. Use PgBouncer connection pooling to reduce active connection count.
+   b. Increase work_mem only for the specific role running large analytics:
+      ALTER ROLE analytics_user SET work_mem = '512MB';
+
+3. If the query is doing an unnecessary sort (no ORDER BY but showing Sort in plan):
+   a. The sort may be forced by a merge join chosen by the planner.
+   b. Try disabling merge joins to see if hash join with higher work_mem is better:
+      SET enable_mergejoin = off;
+      EXPLAIN (ANALYZE, BUFFERS) <query>;
+
+4. Add an index to avoid the sort entirely:
+   If a sort is on a column used in ORDER BY or GROUP BY and there is no index,
+   a covering index eliminates the sort operation:
+   CREATE INDEX CONCURRENTLY idx_<table>_<col> ON <table> (<col>);
+
+5. If temp_file_limit is too restrictive and queries are failing (not just slow):
+   ALTER SYSTEM SET temp_file_limit = '10GB';  -- per-session limit; -1 = unlimited
+   SELECT pg_reload_conf();
+
+6. Check available disk space on the temp directory:
+   -- On Linux: df -h $(psql -c "SHOW data_directory;" -t) | head -2
+
+Escalation:
+- Disk full in pg_wal or base/pgsql_tmp: immediate escalation.
+  Queries will start failing with "could not write to file" errors.
+- work_mem increase causes OOM: reduce immediately;
+  add PgBouncer to reduce active connections first.
+- Recurring large sorts on the same query: query rewrite required.
+  Escalate to development team with the EXPLAIN (ANALYZE) output.
+"""
+        },
+
+        # ── pg_io_performance (PostgreSQL D11 — I/O saturation) ───────────────
+        {
+            "title": "PostgreSQL I/O Saturation — Cache Miss Ratio and bgwriter Write Pressure",
+            "issue_type": "pg_io_performance",
+            "content": """
+Signal fingerprint (what detect_issues.py surfaces for this runbook):
+- issue_type = io_saturation with engine = postgresql (PostgreSQL D11)
+- avg_read_stall_ms (mapped from cache miss ratio * 10) > 20 in pg_statio_user_tables
+  — tables with > 2% cache miss ratio, meaning pages read from disk not buffer cache
+- Sessions in IO or BufferPin wait state in pg_stat_activity
+- pg_stat_bgwriter.buffers_backend > 0 (backends writing their own dirty pages)
+- pg_stat_bgwriter.maxwritten_clean > 0 (bgwriter sweep hitting page limit)
+
+PostgreSQL I/O pressure model:
+PostgreSQL I/O saturation appears as cache miss pressure (heap_blks_read vs total)
+rather than file stall milliseconds as in SQL Server's dm_io_virtual_file_stats.
+The signal meanings:
+  heap_blks_read   = blocks read from disk (cache miss — expensive)
+  heap_blks_hit    = blocks served from shared_buffers (cache hit — cheap)
+  cache_miss_ratio = heap_blks_read / (heap_blks_read + heap_blks_hit)
+  > 2% miss ratio on a production table = I/O pressure worth investigating
+
+Two scenarios with different root causes:
+
+SCENARIO 1 — Working set exceeds shared_buffers:
+The table's hot data does not fit in shared_buffers. Every query reads pages from disk.
+Root cause: shared_buffers too small, or table working set grew beyond the buffer pool.
+
+SCENARIO 2 — Write amplification from bgwriter/checkpoint:
+Heavy writes cause frequent checkpoint bursts and bgwriter sweeps that evict
+clean pages from the buffer pool, causing subsequent reads to go to disk.
+Root cause: high write rate + shared_buffers sized correctly but checkpoint tuning wrong.
+
+Investigation steps:
+1. Find tables with the highest cache miss ratios:
+   SELECT schemaname, relname AS table_name,
+          heap_blks_read,
+          heap_blks_hit,
+          ROUND(100.0 * heap_blks_read /
+                NULLIF(heap_blks_read + heap_blks_hit, 0), 2) AS cache_miss_pct,
+          pg_size_pretty(pg_total_relation_size(relid)) AS total_size
+   FROM pg_statio_user_tables
+   WHERE heap_blks_read + heap_blks_hit > 100
+   ORDER BY cache_miss_pct DESC
+   LIMIT 10;
+
+2. Check index cache miss ratios (index pages also live in shared_buffers):
+   SELECT schemaname, indexrelname,
+          idx_blks_read,
+          idx_blks_hit,
+          ROUND(100.0 * idx_blks_read /
+                NULLIF(idx_blks_read + idx_blks_hit, 0), 2) AS index_miss_pct
+   FROM pg_statio_user_indexes
+   WHERE idx_blks_read + idx_blks_hit > 100
+   ORDER BY index_miss_pct DESC
+   LIMIT 10;
+
+3. Check bgwriter pressure (write-side I/O):
+   SELECT buffers_clean, maxwritten_clean, buffers_backend,
+          buffers_backend_fsync, buffers_checkpoint,
+          ROUND(100.0 * buffers_backend /
+                NULLIF(buffers_checkpoint + buffers_clean + buffers_backend, 0), 2)
+          AS pct_backend_writes
+   FROM pg_stat_bgwriter;
+   (pct_backend_writes > 10% = bgwriter not keeping up with writes)
+
+4. Check sessions in I/O wait right now:
+   SELECT pid, wait_event_type, wait_event,
+          now() - query_start AS elapsed,
+          LEFT(query, 100) AS query_text
+   FROM pg_stat_activity
+   WHERE wait_event_type IN ('IO', 'BufferPin')
+     AND state = 'active';
+
+5. Check effective_cache_size vs actual shared_buffers:
+   SHOW shared_buffers;
+   SHOW effective_cache_size;
+   -- If effective_cache_size >> shared_buffers, the planner may be choosing
+   -- index scans that actually miss the cache — adjust effective_cache_size
+   -- to match actual available OS page cache.
+
+6. Check disk I/O utilization directly:
+   -- On Linux: iostat -x 1 5  (look for %util > 80% on the data disk)
+   -- High %util on data disk = I/O bottleneck at the storage level
+
+Recommended actions:
+1. For cache miss ratio > 5% on key tables (most common fix):
+   a. Increase shared_buffers to fit more of the working set:
+      ALTER SYSTEM SET shared_buffers = '4GB';  -- 25-40% of total RAM
+      -- Requires PostgreSQL restart
+   b. Verify effective_cache_size reflects the actual OS page cache available:
+      ALTER SYSTEM SET effective_cache_size = '12GB';  -- 50-75% of total RAM
+      SELECT pg_reload_conf();  -- no restart needed
+
+2. For tables that are large but only a small "hot" portion is accessed:
+   a. Partition the table by date or tenant so active data fits in buffer pool.
+   b. Archive cold data to a separate tablespace on cheaper storage.
+   c. Create partial indexes on frequently queried subsets:
+      CREATE INDEX idx_orders_recent ON orders (created_at)
+      WHERE created_at > NOW() - INTERVAL '30 days';
+
+3. For bgwriter pressure (pct_backend_writes > 10%):
+   a. Tune bgwriter to flush more aggressively:
+      ALTER SYSTEM SET bgwriter_lru_maxpages = 200;  -- default 100
+      ALTER SYSTEM SET bgwriter_delay = 50;           -- default 200ms
+      SELECT pg_reload_conf();
+   b. Increase checkpoint_completion_target to spread checkpoint I/O:
+      ALTER SYSTEM SET checkpoint_completion_target = 0.9;
+      SELECT pg_reload_conf();
+
+4. For random I/O-heavy workloads on HDDs (rare on modern SSD deployments):
+   a. Reduce random_page_cost to encourage index scans over seq scans:
+      ALTER SYSTEM SET random_page_cost = 1.1;  -- default 4.0; use 1.1-1.5 for SSD
+      SELECT pg_reload_conf();
+
+5. If I/O bottleneck is at the storage level (disk %util > 90% sustained):
+   a. Move the pg_wal directory to a separate disk:
+      ALTER SYSTEM SET wal_level = ...  -- then symlink or use tablespace
+   b. Distribute tables across tablespaces on different disks.
+   c. Upgrade storage tier (NVMe vs SATA SSD vs HDD dramatically different).
+
+Escalation:
+- cache_miss_pct > 30% on a key table: shared_buffers severely undersized.
+  Schedule a maintenance window to increase shared_buffers and restart.
+- buffers_backend_fsync > 0 (growing): CRITICAL — same as pg_memory_pressure SEVERE.
+  Escalate immediately to DBA lead + infrastructure team.
+- Disk %util consistently > 95%: storage replacement required.
+  Escalate to infrastructure as a P1 capacity incident.
+"""
+        },
+
+
+        # ── pg_table_bloat (D12 — MVCC dead tuple bloat) ──────────────────────
+        {
+            "title": "PostgreSQL Table Bloat — MVCC Dead Tuples Accumulating",
+            "issue_type": "pg_table_bloat",
+            "content": """
+Signal fingerprint (what detect_issues.py surfaces for this runbook):
+- issue_type = pg_table_bloat (PostgreSQL D12)
+- dead_pct >= 20% on a table with n_live_tup >= 50,000
+- table_size_mb >= 50 (small tables are irrelevant)
+- write_activity >= 10,000 (write-active tables accumulate bloat fast)
+- Source: pg_stat_user_tables.n_dead_tup / (n_live_tup + n_dead_tup)
+
+Why MVCC creates bloat (essential background):
+PostgreSQL uses MVCC (Multi-Version Concurrency Control). Every UPDATE and
+DELETE creates a new row version and marks the old version as a "dead tuple."
+Dead tuples remain in the table file until VACUUM removes them. Until then:
+  - Table files are larger than they need to be
+  - Every sequential scan reads dead tuples as well as live tuples
+  - Index entries point to dead tuples (index bloat follows table bloat)
+  - DML operations are slower (more pages to update, more WAL written)
+
+The dead_pct column shows: n_dead_tup / (n_live_tup + n_dead_tup) × 100.
+A table at 40% dead_pct has nearly as many dead rows as live rows.
+
+Two scenarios with different urgency:
+
+SCENARIO 1 — Autovacuum is running but cannot keep up:
+  hours_since_vacuum is low (autovacuum ran recently) but dead_pct is high.
+  This means write rate exceeds autovacuum's cleaning rate.
+  Fix: tune autovacuum for this table, or run VACUUM manually.
+
+SCENARIO 2 — Autovacuum is not running on this table:
+  hours_since_vacuum is high (days or more).
+  This means autovacuum is disabled, cost-throttled too aggressively, or
+  overwhelmed by other tables.
+  Fix: run VACUUM manually immediately, then investigate autovacuum settings.
+
+Investigation steps:
+1. Check current bloat state on the affected table:
+   SELECT schemaname, relname, n_dead_tup, n_live_tup,
+          n_dead_tup::float / NULLIF(n_live_tup, 0) AS dead_ratio,
+          pg_size_pretty(pg_total_relation_size(relid)) AS total_size,
+          last_autovacuum, last_vacuum
+   FROM pg_stat_user_tables
+   WHERE relname = '<table_name>'
+   ORDER BY n_dead_tup DESC;
+
+2. Check if autovacuum is currently running on this table:
+   SELECT pid, wait_event_type, wait_event,
+          now() - query_start AS elapsed,
+          LEFT(query, 100) AS vacuum_target
+   FROM pg_stat_activity
+   WHERE backend_type = 'autovacuum worker';
+
+3. Check autovacuum cost settings (throttle that slows autovacuum):
+   SHOW autovacuum_vacuum_cost_delay;
+   SHOW autovacuum_vacuum_cost_limit;
+   -- Low limit + high delay = slow autovacuum = bloat accumulation
+
+4. Check per-table autovacuum overrides:
+   SELECT reloptions FROM pg_class WHERE relname = '<table_name>';
+
+5. For the worst offending table, run pgstattuple if available:
+   SELECT * FROM pgstattuple('<schema>.<table>');
+   -- Shows exact bloat percentage at storage level
+
+Recommended actions:
+1. Run VACUUM ANALYZE immediately on all bloated tables:
+   VACUUM ANALYZE <schema>.<table>;
+   -- No lock required; safe on live production tables
+   -- ANALYZE refreshes statistics (also fixes stale-stats issue)
+
+2. For tables where autovacuum cannot keep up (high write rate):
+   ALTER TABLE <table> SET (
+     autovacuum_vacuum_scale_factor = 0.01,  -- vacuum when 1% dead (default 20%)
+     autovacuum_vacuum_cost_delay = 2        -- 2ms delay (default 20ms)
+   );
+   -- Lower scale_factor = autovacuum triggers sooner
+   -- Lower cost_delay = autovacuum runs faster (trades CPU for freshness)
+
+3. For tables where autovacuum was disabled:
+   ALTER TABLE <table> RESET (autovacuum_enabled);
+   -- Never disable autovacuum on high-churn tables
+
+4. Global autovacuum tuning if multiple tables are bloated:
+   ALTER SYSTEM SET autovacuum_max_workers = 5;        -- default 3
+   ALTER SYSTEM SET autovacuum_vacuum_cost_delay = 2;  -- default 20ms
+   SELECT pg_reload_conf();
+
+5. After VACUUM completes, reclaim disk space from severe bloat:
+   VACUUM FULL <table>;  -- WARNING: exclusive lock required, use with caution
+   -- Alternative with no lock: pg_repack extension (preferred for production)
+
+Escalation:
+- dead_pct > 60% on a critical table: query performance may be severely degraded.
+  Run VACUUM ANALYZE immediately, then investigate root cause.
+- VACUUM ANALYZE has been running for > 30 minutes with no progress: may be blocked
+  by a long-running transaction. Check pg_stat_activity for sessions holding
+  transactions open (state = 'idle in transaction').
+- If bloat is returning within hours of VACUUM: write rate exceeds autovacuum capacity.
+  Architectural review required (partitioning, archiving, or dedicated VACUUM workers).
+"""
+        },
+
+        # ── pg_vacuum_lag (D13 — vacuum lag + XID wraparound risk) ────────────
+        {
+            "title": "PostgreSQL Vacuum Lag — Autovacuum Behind Schedule or XID Wraparound Risk",
+            "issue_type": "pg_vacuum_lag",
+            "content": """
+Signal fingerprint (what detect_issues.py surfaces for this runbook):
+- issue_type = pg_vacuum_lag (PostgreSQL D13)
+- Two sub-signals — either can fire independently:
+
+Sub-signal A (signal_type = LAG):
+  n_mod_since_analyze > 10% of n_live_tup (planner statistics are stale)
+  AND hours_since_analyze > 48 (autovacuum has not refreshed statistics)
+  This fires BEFORE dead_pct becomes critical — it is a pre-incident signal.
+
+Sub-signal B (signal_type = WRAPAROUND):
+  age(relfrozenxid) > 500,000,000 XIDs — approaching XID wraparound limit.
+  CRITICAL threshold: age > 1,500,000,000 XIDs (forced VACUUM FREEZE imminent).
+  Source: pg_class.relfrozenxid (readable by pg_monitor role).
+
+Why XID wraparound is the most severe PostgreSQL failure mode:
+PostgreSQL uses 32-bit transaction IDs (XIDs). The maximum is ~2.1 billion.
+When a table's XID age approaches the limit, PostgreSQL must freeze old XIDs
+to prevent wraparound. If the table is not vacuumed in time:
+  1. PostgreSQL forcibly runs VACUUM FREEZE on that table
+  2. VACUUM FREEZE holds an exclusive lock until complete
+  3. All writes to that table are blocked for the duration
+  4. Duration can be hours on large tables
+  5. This has caused complete production outages at Sentry, Mailchimp, and Figma
+
+Sub-signal A — Stale statistics investigation:
+1. Check which tables have stale statistics:
+   SELECT schemaname, relname, n_mod_since_analyze, n_live_tup,
+          ROUND(100.0 * n_mod_since_analyze / NULLIF(n_live_tup, 0), 1) AS mod_pct,
+          last_autoanalyze, last_analyze
+   FROM pg_stat_user_tables
+   WHERE n_mod_since_analyze > 0.1 * n_live_tup
+   ORDER BY n_mod_since_analyze DESC;
+
+2. Check autovacuum is enabled and running:
+   SHOW autovacuum;
+   SELECT * FROM pg_stat_activity WHERE backend_type = 'autovacuum worker';
+
+3. Run ANALYZE to immediately refresh statistics:
+   ANALYZE <schema>.<table>;
+   -- ANALYZE alone (no VACUUM) is safe and fast — just refreshes statistics
+
+Sub-signal B — XID wraparound investigation:
+1. Check all tables by XID age (most critical first):
+   SELECT n.nspname, c.relname,
+          age(c.relfrozenxid) AS xid_age,
+          2100000000 - age(c.relfrozenxid) AS xids_until_forced_freeze,
+          pg_size_pretty(pg_total_relation_size(c.oid)) AS table_size
+   FROM pg_class c
+   JOIN pg_namespace n ON n.oid = c.relnamespace
+   WHERE c.relkind = 'r'
+   ORDER BY age(c.relfrozenxid) DESC
+   LIMIT 20;
+
+2. Check database-level XID age (also important):
+   SELECT datname, age(datfrozenxid) AS db_xid_age
+   FROM pg_database
+   ORDER BY age(datfrozenxid) DESC;
+
+3. Check autovacuum_freeze_max_age setting:
+   SHOW autovacuum_freeze_max_age;
+   -- Default 200,000,000. Tables older than this trigger aggressive freeze.
+
+Recommended actions for Sub-signal A (stale statistics):
+1. Run ANALYZE on all flagged tables immediately:
+   ANALYZE <schema>.<table>;
+
+2. Tune autovacuum to analyze more frequently on high-churn tables:
+   ALTER TABLE <table> SET (
+     autovacuum_analyze_scale_factor = 0.01,  -- analyze when 1% changed (default 20%)
+     autovacuum_analyze_threshold    = 100     -- minimum row threshold
+   );
+
+3. Check if autovacuum is cost-throttled so severely it cannot keep up:
+   SHOW autovacuum_vacuum_cost_delay;
+   -- If > 10ms: consider lowering to 2ms for high-churn tables
+
+Recommended actions for Sub-signal B (XID wraparound — URGENT):
+1. If xid_age > 1,500,000,000 (CRITICAL): ACT IMMEDIATELY
+   VACUUM FREEZE <schema>.<table>;
+   -- This freezes all XIDs. May take minutes to hours on large tables.
+   -- DO THIS NOW — waiting risks a forced freeze that blocks all writes.
+
+2. If xid_age between 500M and 1.5B (WARNING): plan maintenance window
+   -- Schedule VACUUM FREEZE during a low-traffic window
+   -- Monitor: SELECT relname, age(relfrozenxid) FROM pg_class
+   --          WHERE relkind = 'r' ORDER BY age(relfrozenxid) DESC;
+
+3. Enable autovacuum aggressiveness to prevent future wraparound:
+   ALTER SYSTEM SET autovacuum_freeze_max_age = 150000000;  -- trigger earlier
+   ALTER SYSTEM SET autovacuum_max_workers = 5;
+   SELECT pg_reload_conf();
+
+4. For individual tables with very old XIDs:
+   ALTER TABLE <table> SET (autovacuum_freeze_min_age = 0);
+   -- Forces autovacuum to freeze all tuples immediately on next run
+
+Escalation:
+- WRAPAROUND CRITICAL (xid_age > 1.5B): escalate to DBA lead immediately.
+  Scheduled downtime may be required for VACUUM FREEZE on very large tables.
+  Contact infrastructure team to block new writes during freeze if necessary.
+- If VACUUM FREEZE is blocked by a long-running transaction: identify and
+  terminate that transaction (pg_terminate_backend) before wraparound occurs.
+- autovacuum_freeze_max_age approaching: architectural review of transaction
+  rate and table design required.
+"""
+        },
+
+    ]
+
+
+def insert_runbooks():
+    """Embed + insert runbooks into Postgres."""
+    runbooks = get_runbooks()
+    model = SentenceTransformer("all-MiniLM-L6-v2")
+
+    conn = connect_postgres()
+    cursor = conn.cursor()
+    cursor.execute("TRUNCATE TABLE runbooks RESTART IDENTITY")
+
+    insert_sql = """
+        INSERT INTO runbooks (title, issue_type, content, embedding)
+        VALUES (%s, %s, %s, %s)
+    """
+    for rb in runbooks:
+        emb = model.encode(rb["content"]).tolist()
+        emb_literal = "[" + ",".join(map(str, emb)) + "]"
+        cursor.execute(insert_sql, (rb["title"], rb["issue_type"], rb["content"], emb_literal))
+
+    conn.commit()
+    conn.close()
+    pg_count = sum(1 for r in runbooks if r["issue_type"].startswith("pg_") or r["issue_type"] == "wal_replication")
+    ss_count = len(runbooks) - pg_count
+    print(f"✅ Inserted {len(runbooks)} runbooks ({pg_count} PostgreSQL, {ss_count} SQL Server).")
+
+
+def verify_load():
+    """Sanity check: confirm insertion order and issue_type mapping."""
+    conn = connect_postgres()
+    cur = conn.cursor()
+    cur.execute("SELECT id, title, issue_type FROM runbooks ORDER BY id;")
+    rows = cur.fetchall()
+    conn.close()
+
+    print("\nInserted runbooks:")
+    print(f"  {'ID':<4}  {'issue_type':<30}  title")
+    print(f"  {'──':<4}  {'──────────':<30}  ─────")
+    for r in rows:
+        print(f"  {r[0]:<4}  {r[2]:<30}  {r[1]}")
+
+    # ── SQL Server expected types ──────────────────────────────────────────────
+    # All VALUES from ISSUE_TYPE_TO_RUNBOOK_TYPE in detect_issues.py.
+    sqlserver_expected = {
+        "job_performance",
+        "blocking",
+        "data_loading_contention",
+        "query_performance",
+        "io_performance",
+        "plan_regression",
+        "deadlock",
+        "memory_pressure",
+        "cpu_pressure",
+        "cdc_log_pressure",
+        "long_running_execution",
+        "tempdb_pressure",
+    }
+
+    # ── PostgreSQL expected types ──────────────────────────────────────────────
+    # All VALUES from PG_ISSUE_TYPE_TO_RUNBOOK_TYPE in detect_issues.py.
+    postgresql_expected = {
+        "wal_replication",
+        "pg_memory_pressure",
+        "pg_cpu_pressure",
+        "pg_query_performance",
+        "pg_temp_pressure",
+        "pg_io_performance",
+        "pg_table_bloat",          # D12 — MVCC dead tuple bloat
+        "pg_vacuum_lag",           # D13 — vacuum lag + XID wraparound
+        "blocking",                # shared — same runbook serves both engines
+        "long_running_execution",  # shared — engine-neutral severity scoring
+    }
+
+    all_expected = sqlserver_expected | postgresql_expected
+    found_types  = {r[2] for r in rows}
+    missing      = all_expected - found_types
+    orphaned     = found_types - all_expected
+
+    print(f"\n  SQL Server runbook types expected : {len(sqlserver_expected)}")
+    print(f"  PostgreSQL runbook types expected : {len(postgresql_expected - sqlserver_expected)}")
+    print(f"  Shared types (both engines)       : {len(sqlserver_expected & postgresql_expected)}")
+
+    if missing:
+        print(f"\n❌ ERROR: expected runbook types MISSING from table: {missing}")
+        print("   detect_issues.py will call Claude with zero runbook guidance for these.")
+        print("   Add runbooks for these types to get_runbooks() immediately.")
+    if orphaned:
+        print(f"\n⚠️  WARNING: runbook types in table not in any mapping: {orphaned}")
+        print("   Either add to ISSUE_TYPE_TO_RUNBOOK_TYPE / PG_ISSUE_TYPE_TO_RUNBOOK_TYPE")
+        print("   in detect_issues.py, or remove from get_runbooks() if intentionally retired.")
+
+    if not missing and not orphaned:
+        print(f"\n✅ All {len(found_types)} runbook types present and fully wired to detectors.")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(
+        description="Load runbooks into PostgreSQL for OpsInsights.",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        default=False,
+        help="Drop and recreate runbooks table even if it already has data.",
+    )
+    parser.add_argument(
+        "--pg-user",
+        default=None,
+        help=(
+            "PostgreSQL user to connect as (overrides PG_USER in .env). "
+            "Use opsinsights_admin when PG_USER in .env is opsinsights_ro."
+        ),
+    )
+    parser.add_argument(
+        "--pg-password",
+        default=None,
+        help=(
+            "PostgreSQL password for the user specified in --pg-user "
+            "(overrides PG_PASSWORD in .env)."
+        ),
+    )
+    args = parser.parse_args()
+
+    # Override PG_USER / PG_PASSWORD if supplied on the command line
+    if args.pg_user:
+        os.environ["PG_USER"] = args.pg_user
+        print(f"ℹ️  Connecting as: {args.pg_user} (overridden via --pg-user)")
+    if args.pg_password:
+        os.environ["PG_PASSWORD"] = args.pg_password
+
+    setup_vector_table(force=args.force)
+    insert_runbooks()
+    verify_load()

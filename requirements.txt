@@ -1,0 +1,52 @@
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# OpsInsights — Python Dependencies
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# Python version: 3.10 or higher (required for "type | None" union syntax)
+#
+# Install:
+#   pip install -r requirements.txt
+#
+# To install inside a virtual environment (recommended):
+#   python -m venv venv
+#   venv\Scripts\activate          # Windows
+#   source venv/bin/activate       # Linux / macOS
+#   pip install -r requirements.txt
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+# ── Environment / configuration ───────────────────────────────────────────────
+python-dotenv>=1.0.0          # reads .env into os.environ
+
+# ── SQL Server connectivity ───────────────────────────────────────────────────
+pyodbc>=4.0.39                # requires "ODBC Driver 17 for SQL Server" installed
+                              # Windows: download from Microsoft
+                              # Linux:   msodbcsql17 package from packages.microsoft.com
+
+# ── Data manipulation ─────────────────────────────────────────────────────────
+pandas>=2.0.0                 # used for DMV result processing in all scripts
+
+# ── PostgreSQL connectivity ───────────────────────────────────────────────────
+psycopg2-binary>=2.9.0        # connects to PostgreSQL runbook knowledge base
+                              # use psycopg2 (non-binary) in production if building
+                              # from source for better portability
+
+# ── Embedding model (runbook KB) ─────────────────────────────────────────────
+sentence-transformers>=2.2.0  # downloads all-MiniLM-L6-v2 on first run (~90MB)
+                              # requires internet access on first run only;
+                              # model is cached locally after that
+                              # on restricted networks: pre-download the model and
+                              # set SENTENCE_TRANSFORMERS_HOME env var to point to it
+
+# ── Anthropic API (AI-assisted RCA) ──────────────────────────────────────────
+anthropic>=0.20.0             # calls Claude API for JSON-formatted root cause analysis
+                              # requires ANTHROPIC_API_KEY in .env
+
+# ── Optional: alternative LLM providers ──────────────────────────────────────
+# The LLMClient abstraction (AI_SQL_Analyzer/ai/llm_client.py) supports
+# swapping providers without code changes — just set env vars:
+#
+#   CLAUDE_PROVIDER=openai
+#   CLAUDE_MODEL=gpt-4o
+#   OPENAI_API_KEY=sk-...
+#
+# Uncomment to enable:
+# openai>=1.10.0              # OpenAI Chat Completions API (gpt-4o, gpt-4o-mini)

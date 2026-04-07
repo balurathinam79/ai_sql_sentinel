@@ -1,0 +1,1404 @@
+# AI SQL Analyzer
+### Autonomous Performance Intelligence for SQL Server
+
+> **For the business overview and executive summary, see `AI_SQL_Analyzer_README_v3.docx`.**  
+> This document is the complete technical reference for engineers, DBAs, and everyone on the team who builds, operates, or maintains this system.
+
+---
+
+## The Problem This Solves
+
+Every team running SQL Server has experienced this: a job that normally takes four minutes has been running for forty. The on-call engineer logs in, runs queries manually, scrolls through wait stats, checks blocking chains, reads deadlock XML. Thirty minutes later they have a theory. Another twenty to confirm it. By the time a fix is in place, an hour is gone — and that was an easy one.
+
+**AI SQL Analyzer eliminates that investigation.** The moment a problem surfaces it collects the same evidence your best DBA would gather, reasons through it using a structured diagnostic framework, and produces a plain-English root-cause diagnosis with specific, executable SQL steps — automatically, unattended, on a schedule.
+
+The difference from every other SQL Server monitoring tool: they tell you *something is wrong*. This one tells you *why it is wrong and what to do about it*, grounded in evidence from your own server, not generic heuristics.
+
+```
+🚨 Found 1 issue
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+📊  Type:  cdc_log_pressure
+    Job:   CDC_LOG_SCAN
+    Desc:  2 stuck/idle CDC scan session(s). Log write latency 18.3ms avg.
+
+🤖  Asking AI to analyze...
+
+🔍  AI Analysis:
+    Root Cause:  CDC scan session stuck for 420s with 0 commands processed.
+                 Transaction log held open — WRITELOG cascading to all concurrent DML.
+    Confidence:  87%
+
+    Evidence:
+      • scan_status=STUCK_ACTIVE, duration=420s, command_count=0
+      • avg_write_ms=18.3 on OpsInsights (threshold: 5ms)
+      • WRITELOG waits on 4 concurrent sessions during job window
+
+    Recommended Actions:
+      1. EXEC sys.sp_cdc_stop_job 'capture'; EXEC sys.sp_cdc_start_job 'capture';
+      2. Tune sp_cdc_change_job @maxtrans=2000, @maxscans=20
+      3. Verify log disk throughput — avg_write_ms > 10ms indicates disk saturation
+
+✅ AI analysis saved to Incidents
+```
+
+---
+
+## Table of Contents
+
+1. [Architecture Overview](#1-architecture-overview)
+2. [Project Structure](#2-project-structure)
+3. [Full Execution Flow](#3-full-execution-flow)
+4. [The 11 Detectors](#4-the-11-detectors)
+5. [Alert Quality — Phase 1 & 2](#5-alert-quality--phase-1--2)
+6. [The AI Analysis Pipeline](#6-the-ai-analysis-pipeline)
+7. [Historical Mode — `--date` and `--date-range`](#7-historical-mode----date-and---date-range)
+8. [Demo Mode — `--demo`](#8-demo-mode----demo)
+9. [Snapshot Collection — collect_snapshots.py](#9-snapshot-collection--collect_snapshotspy)
+10. [Knowledge Base — setup_knowledge_base.py](#10-knowledge-base--setup_knowledge_basepy)
+11. [Prerequisites & Installation](#11-prerequisites--installation)
+12. [Configuration — .env Reference](#12-configuration--env-reference)
+13. [Database Setup](#13-database-setup)
+14. [Running the System](#14-running-the-system)
+15. [Scheduling](#15-scheduling)
+16. [Notifications](#16-notifications)
+17. [Security Model](#17-security-model)
+18. [Test Suite](#18-test-suite)
+19. [Troubleshooting](#19-troubleshooting)
+20. [Package Module Reference](#20-package-module-reference)
+21. [PostgreSQL Engine — Phase 2 & 3](#21-postgresql-engine--phase-2--3)
+
+---
+
+## 1. Architecture Overview
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                        SCHEDULED JOBS                           │
+│                                                                 │
+│  collect_snapshots.py          detect_issues.py                 │
+│  (every 5 min)                 (on-demand or scheduled)         │
+└──────────────┬──────────────────────────┬───────────────────────┘
+               │                          │
+               ▼                          ▼
+┌──────────────────────┐    ┌─────────────────────────────────────┐
+│   SQL SERVER         │    │   DETECTION ENGINE                  │
+│                      │◄───│                                     │
+│  (read-only DMVs)    │    │  11 SQL Server Detectors (D1-D11)   │
+│  sys.dm_exec_*       │    │  13 PostgreSQL Detectors (D2-D13)   │
+│  ring buffers        │    │  Both engines share:                │
+│  job history         │    │  • Suppression layer                │
+│                      │    │  • AI analysis pipeline             │
+│  Snapshot Tables:    │    │  • Alert quality (Phase 1/2)        │
+│  SnapshotBlocking    │    │  • pgvector runbook retrieval       │
+│  SnapshotDeadlocks   │    └─────────────┬───────────────────────┘
+│  SnapshotMemory      │                  │
+│  SnapshotCpu         │                  │
+│  SnapshotCdcLog      │                  │
+└──────────────────────┘                  │ issues[]
+                                          ▼
+                    ┌────────────────────────────────────────────┐
+                    │   SUPPRESSION LAYER (Phase 1)              │
+                    │   cooldown · maintenance window ·          │
+                    │   known-slow-jobs · min threshold          │
+                    └─────────────┬──────────────────────────────┘
+                                  │ unsuppressed issues[]
+                                  ▼
+                    ┌────────────────────────────────────────────┐
+                    │   AI ANALYSIS PIPELINE                     │
+                    │                                            │
+                    │  1. Sanitize PII (hash logins/hosts)       │
+                    │  2. Build issue_description                │
+                    │  3. Retrieve runbooks (pgvector RAG)       │
+                    │  4. Correlate issues by time window        │
+                    │  5. Find historical patterns               │
+                    │  6. Build structured prompt (9 parts)      │
+                    │  7. Call LLMClient (provider-agnostic)     │
+                    │  8. Parse + validate JSON response         │
+                    │  9. Store to public.incidents (Neon PG)      │
+                    │ 10. Record to public.alert_quality (Neon PG)│
+                    └─────────────┬──────────────────────────────┘
+                                  │
+                     ┌────────────┴──────────────┐
+                     ▼                           ▼
+          ┌─────────────────┐        ┌──────────────────────┐
+          │  PostgreSQL     │        │  Console / notify.py │
+          │  (pgvector)     │        │  Slack / Email alert │
+          │  runbooks table │        └──────────────────────┘
+          └─────────────────┘
+```
+
+**Three databases — distinct roles:**
+
+| Database | Engine | Role |
+|---|---|---|
+| Monitored SQL Server | SQL Server (your server) | **Evidence source only** — read-only DMV queries. `opsinsights_svc` needs only `VIEW SERVER STATE` + `SQLAgentReaderRole`. No table grants. Never written to. |
+| Monitored PostgreSQL | PostgreSQL (any target) | **Evidence source only** — read-only `pg_stat_*` views via `pg_monitor`. Never written to. |
+| `opsinsights_kb` on Neon | PostgreSQL + pgvector | **Log Capture + Knowledge Base** — ALL persistent storage: `incidents`, `alert_quality`, `job_history`, `query_metrics`, `snapshot_*` (6 tables), `runbooks`, `monitored_targets`, `schema_migrations`, `ingestion_watermarks`. All writes go here only. |
+
+---
+
+## 2. Project Structure
+
+```
+AI_SQL_Analyzer/                    ← project root
+│
+├── detect_issues.py                ← MAIN ENTRY POINT — run this
+├── collect_snapshots.py            ← Snapshot collector (schedule every 5 min)
+├── setup_knowledge_base.py         ← One-time: load runbooks into PostgreSQL
+├── preflight_setup.py              ← Validates setup, applies schema migrations
+├── notify.py                       ← Optional: Slack / email alerts
+├── run_tests.py                    ← Test runner (432 tests, no DB required)
+├── requirements.txt                ← Python dependencies
+├── .env                            ← Credentials (never commit)
+├── .gitignore
+├── SECURITY.md                     ← Security reference: permissions & data handling
+│
+├── docs/
+│   └── LLM_PROMPT_STRUCTURE.md     ← Field-by-field annotation of what the AI receives
+│
+├── database/sqlserver/             ← Idempotent migration scripts (run in order)
+│   └── 007_security_reference.sql  ← GRANT statements for opsinsights_svc + DBA verification query
+│
+├── database/sqlserver_archive/    ← Historical SQL Server migrations (archived — no longer applied)
+│   ├── 001_create_incidents.sql   ← Archived — incidents now in Neon PostgreSQL
+│   ├── 002_create_jobhistory_if_needed.sql  ← Archived — job_history now in Neon
+│   ├── 003_create_snapshot_tables.sql       ← Archived — snapshots now in Neon
+│   ├── 004_add_event_start_end_columns.sql
+│   ├── 005_add_indexes.sql
+│   ├── 006_create_schema_version.sql
+│   ├── 008_create_or_alter_usp_ingest_jobhistory.sql
+│   └── 009_create_alert_quality.sql  ← Archived — alert_quality now in Neon
+│
+├── SECURITY_login.sql              ← Create opsinsights_svc login (run as sysadmin)
+├── Postgreql_object.sql            ← PostgreSQL schema (runbooks table + roles)
+│
+├── tests/
+│   ├── test_long_running.py        ← 69 tests: every D8 scoring branch at boundary
+│   ├── test_detectors.py           ← 37 tests: D2/D4/D5/D6/D7 pattern detectors (D9/D10/D11 each have dedicated test files)
+│   ├── test_suppression.py         ← 40 tests: all 4 suppression rules
+│   ├── test_detect_issues_helpers.py ← 27 tests: JSON parsing, AI validation, schema
+│   ├── test_sanitization.py        ← 25 tests: PII sanitisation contracts
+│   ├── test_preflight.py           ← 22 tests: environment validation, migrations
+│   ├── test_quality_metrics.py     ← 29 tests: quality scorecard computation
+│   ├── test_correlation.py         ← 15 tests: time-overlap grouping, blocking window
+│   ├── test_retrieval.py           ← 12 tests: runbook retrieval, similarity threshold
+│   ├── test_integration_demo.py    ← 13 tests: end-to-end AI pipeline (skips without key)
+│   └── fixtures/
+│       └── demo_incidents.py       ← 7 synthetic incidents for --demo and integration tests
+│
+└── AI_SQL_Analyzer/                ← Modular package — all logic lives here
+    ├── config/
+    │   ├── settings.py             ← _require_env(), load_runtime_config()
+    │   └── constants.py            ← ISSUE_TYPE_TO_RUNBOOK_TYPE map
+    ├── data_sources/
+    │   ├── connections.py          ← connect_to_sql_server(), connect_monitored_postgres_from_ctx(), connect_postgres()
+    │   ├── sqlserver_live.py       ← SQL Server live DMV collectors (D1-D11)
+    │   ├── sqlserver_snapshots.py  ← SQL Server historical snapshot readers
+    │   ├── postgresql_live.py      ← PostgreSQL live evidence collectors (D2-D11, D12/D13)
+    │   ├── postgresql_snapshots.py ← PostgreSQL historical snapshot readers
+    │   ├── repository.py           ← Neon repository: insert_snapshot_*, ensure_target_registered_from_ctx()
+    │   └── target_context.py       ← TargetContext dataclass — host, engine, credentials, capability flags
+    ├── detectors/
+    │   ├── jobs.py                 ← find_slow_jobs(), find_trending_jobs() — D1 & D3
+    │   ├── blocking.py             ← detect_refresh_contention_pattern() — D2
+    │   ├── deadlocks.py            ← detect_deadlock_pattern() — D4
+    │   ├── resources.py            ← detect_memory/cpu_pressure_pattern() — D5 & D6
+    │   ├── cdc.py                  ← detect_cdc_log_pressure_pattern() — D7
+    │   ├── long_running.py         ← detect_long_running_execution_pattern(), _score_session() — D8
+    │   ├── query_intelligence.py   ← D9 orchestrator: Signals A/B/C/D/E (missing idx, plan instability, high-read, index pressure, stale stats)
+    │   ├── index_pressure.py       ← D9 Signal D scoring engine — unused high-cost indexes on write-heavy tables
+    │   ├── tempdb_pressure.py      ← get_tempdb_pressure_evidence(), detect_tempdb_pressure_pattern() — D10
+    │   ├── io_saturation.py        ← get_io_saturation_evidence(), detect_io_saturation_pattern() — D11
+    │   └── pg_maintenance.py       ← D12/D13 (PostgreSQL only): table bloat + vacuum lag + XID wraparound
+    ├── ai/
+    │   ├── client.py               ← Claude client (delegates to LLMClient)
+    │   ├── llm_client.py           ← LLMClient — provider-agnostic (anthropic/openai)
+    │   ├── prompts.py              ← build_ai_context() — 9-section prompt builder
+    │   └── sanitization.py         ← PII sanitisation before every API call
+    ├── knowledge_base/
+    │   ├── embeddings.py           ← Lazy SentenceTransformer loader (all-MiniLM-L6-v2)
+    │   ├── retrieval.py            ← retrieve_relevant_runbooks() — pgvector cosine search
+    │   ├── correlation.py          ← correlate_issues_by_time(), find_historical_patterns(),
+    │   │                              get_blocking_for_window()
+    │   └── incident_memory.py      ← fetch_recent_incidents_for_job(), summarize_job_memory(),
+    │                                  summarize_this_run()  [Group B refactor]
+    ├── persistence/
+    │   └── storage.py              ← extract_json_object(), _validate_ai_response(),
+    │                                  store_incident(), _record_alert_quality(),
+    │                                  validate_schema()  [Group A refactor]
+    ├── quality/                    ← Phase 1 & 2 — alert quality
+    │   ├── suppression.py          ← should_suppress() — 4 rules, pure function
+    │   ├── metrics.py              ← compute_quality_report(), print_quality_report()
+    │   └── feedback.py             ← record_feedback() — operator labelling CLI
+    └── utils/
+        └── validation.py           ← querymetrics_has_jobname_column()
+```
+
+> **Architecture principle:** `detect_issues.py` is orchestration only — thin proxy wrappers that delegate to `AI_SQL_Analyzer/`. All logic, all testable code lives in the package. Modules inside `AI_SQL_Analyzer/` must never import `detect_issues.py` (prevents circular imports). Functions that need connection or config objects receive them as injected callables from the proxy layer — this is how `storage.py` and `incident_memory.py` access the database without creating a circular dependency.
+
+---
+
+## 3. Full Execution Flow
+
+```
+python detect_issues.py [--date YYYY-MM-DD] [--no-ai] [--demo] [--date-range START:END]
+                        [--quality-report [--quality-days N]] [--skip-preflight]
+```
+
+```
+STARTUP
+  │
+  ├─ Load .env (python-dotenv)
+  ├─ _require_env(): validate DB_PASSWORD, PG_PASSWORD at startup
+  │   └─ Exits immediately if missing — no silent failures
+  │
+  ├─ Parse CLI args (argparse)
+  │   ├─ --date YYYY-MM-DD    → HISTORICAL_MODE=True, TARGET_DATE
+  │   ├─ --date-range S:E     → calls _run_date_range(), exits
+  │   ├─ --no-ai              → NO_AI_MODE=True (skips API calls)
+  │   ├─ --demo               → calls _run_demo_mode(), exits (no DB required)
+  │   ├─ --quality-report     → prints metrics from public.alert_quality (Neon PG), exits
+  │   └─ --skip-preflight     → skips preflight (use in high-freq scheduled runs)
+  │
+  ├─ [if --demo]         → _run_demo_mode(): loads tests/fixtures/demo_incidents.py,
+  │                         runs full AI pipeline, does NOT store results
+  ├─ [if --date-range]   → _run_date_range(): repeats detection loop per date
+  ├─ [if --quality-report] → print_quality_report(), exit 0
+  │
+  ├─ preflight_setup.py → validate environment, apply pending migrations
+  ├─ is_sql_server() → confirm SQL Server engine (exits gracefully on other engines)
+  ├─ validate_schema() → confirm public.incidents (Neon PG) has all required columns
+  │
+EVIDENCE COLLECTION (once, shared across all detectors)
+  │
+  ├─ blocking_snapshot = get_blocking_and_lock_evidence()
+  │   ├─ Live:       sys.dm_exec_requests JOIN sys.dm_exec_sessions
+  │   │              WHERE blocking_session_id <> 0 OR wait_type LIKE 'LCK_M_%'
+  │   └─ Historical: SELECT FROM public.snapshot_blocking (Neon PG) WHERE snapshot_time = TARGET_DATE
+  │
+  └─ server_context = get_cross_database_pressure()
+      ├─ Aggregated CPU/reads/waits/log-latency per database (no query text, no logins)
+      ├─ Sanitized immediately via sanitize_server_context()
+      └─ Returns empty DataFrame in historical mode (no snapshot table for this)
+
+DETECTOR PHASE (11 detectors run sequentially)
+  │
+  ├─ DETECTOR 1 — find_slow_jobs()                      [detectors/jobs.py]
+  │   ├─ SQL: compare last-24h AVG duration vs P50 median of days -30 to -7
+  │   ├─ Requires ≥10 baseline runs for statistical stability
+  │   ├─ Threshold: current > baseline × 2 (200% of baseline)
+  │   ├─ Returns run_date (event_start) and run_end_date (event_end) per job
+  │   │   └─ run_end_date uses PERSISTED computed column; falls back to DATEADD if absent
+  │   ├─ get_query_context(job_name) — Query Store regressions if QueryMetrics populated
+  │   ├─ get_blocking_for_window(event_start, event_end) — time-scoped blocking only
+  │   │   └─ Blocking that started after the job finished is NOT sent to the AI
+  │   └─ register_issue(issues, "job_slowdown", event_start, event_end)
+  │
+  ├─ DETECTOR 2 — detect_refresh_contention_pattern()   [detectors/blocking.py]
+  │   ├─ True if any row has wait_type LIKE 'LCK_M_%' OR blocking_session_id > 0
+  │   ├─ Intentionally broad — false positives preferred over missed contention at triage
+  │   └─ register_issue(issues, "contention_lock_blocking")
+  │
+  ├─ DETECTOR 3 — find_trending_jobs()                  [detectors/jobs.py]
+  │   ├─ Linear regression on last-14-days durations (pure T-SQL window functions)
+  │   ├─ slope = (n×Σ(xy) − Σx×Σy) / (n×Σ(x²) − (Σx)²)
+  │   │   x = ROW_NUMBER() by run_date, y = duration_seconds
+  │   ├─ Fires: positive slope AND latest ≥ 1.3× period avg AND ≤ 2.0× (not yet D1)
+  │   ├─ Uses LAST_VALUE() for latest run — not MAX() which returns historical worst
+  │   ├─ Requires ≥5 runs for regression stability
+  │   └─ register_issue(issues, "job_slowdown") — early warning, no double-alert with D1
+  │
+  ├─ DETECTOR 4 — get_deadlock_evidence()               [data_sources/sqlserver_live.py]
+  │   ├─ Live: parses system_health ring_buffer XML for xml_deadlock_report (last 2h)
+  │   │   └─ Ring buffer ~256 events max; resets on SQL Server restart
+  │   │      Historical mode uses public.snapshot_deadlocks in Neon PG (durable, survives restarts)
+  │   ├─ True if any deadlock rows returned
+  │   ├─ event_start = timestamp of most recent deadlock event
+  │   └─ register_issue(issues, "deadlock", resource_df=deadlock_df)
+  │
+  ├─ DETECTOR 5 — get_memory_pressure_evidence()        [data_sources/sqlserver_live.py]
+  │   ├─ Two queries combined:
+  │   │   ├─ sys.dm_exec_requests: sessions with RESOURCE_SEMAPHORE wait
+  │   │   └─ sys.dm_os_ring_buffers RING_BUFFER_RESOURCE_MONITOR: last 10 RAM snapshots
+  │   │       → attrs: server_memory_pct, available_physical_kb
+  │   ├─ True if active RESOURCE_SEMAPHORE waiters OR server_memory_pct > 92%
+  │   └─ register_issue(issues, "memory_pressure", resource_df=memory_df)
+  │
+  ├─ DETECTOR 6 — get_cpu_pressure_evidence()           [data_sources/sqlserver_live.py]
+  │   ├─ Two queries combined:
+  │   │   ├─ sys.dm_os_ring_buffers RING_BUFFER_SCHEDULER_MONITOR: last 30 CPU% samples
+  │   │   │   → attrs: avg_sql_cpu_pct, max_sql_cpu_pct, cpu_samples
+  │   │   └─ sys.dm_exec_requests: sessions with SOS_SCHEDULER_YIELD / high cpu_time
+  │   ├─ True if avg_sql_cpu_pct > 80% OR max > 95% (requires ≥5 samples to avoid spikes)
+  │   └─ register_issue(issues, "cpu_pressure", resource_df=cpu_df)
+  │
+  ├─ DETECTOR 7 — get_cdc_log_pressure_evidence()       [data_sources/sqlserver_live.py]
+  │   ├─ Guard: is_sql_server_with_cdc_enabled() — completely silent on CDC-off instances
+  │   ├─ Two queries combined:
+  │   │   ├─ sys.dm_cdc_log_scan_sessions: scan state classification
+  │   │   │   STUCK_ACTIVE    = open >5min, command_count=0 (holding log, doing nothing)
+  │   │   │   STUCK_COMPLETED = closed but 0 commands processed (chronic)
+  │   │   │   IDLE_HOLDING    = open >60s, tran_count=0
+  │   │   └─ sys.dm_io_virtual_file_stats(NULL,NULL) JOIN sys.master_files WHERE type='LOG'
+  │   │       → attrs: max_avg_write_ms, top_stall_db, top_stall_ms, log_io_detail
+  │   │       Note: (NULL,NULL) queries ALL files — targeting file_id=2 misses log files
+  │   ├─ True if any problematic scan status OR max_avg_write_ms > 5.0ms
+  │   └─ register_issue(issues, "cdc_log_pressure", resource_df=cdc_df)
+  │
+  └─ DETECTOR 8 — get_long_running_execution_evidence() [data_sources/sqlserver_live.py]
+      ├─ Live-only — historical mode returns empty DataFrame silently
+      │   (session state is ephemeral; same pattern as get_cross_database_pressure())
+      ├─ Eligibility (applied in SQL):
+      │   ├─ session_id > 50          — exclude SQL Server internal threads
+      │   ├─ is_user_process = 1      — only user sessions
+      │   ├─ status IN ('running','suspended')
+      │   └─ total_elapsed_time > 1,800,000ms (30 min = WARNING_THRESHOLD_MS)
+      ├─ Severity scoring per session (_score_session() in detectors/long_running.py):
+      │   +3  elapsed ≥ CRITICAL_THRESHOLD_MS (60 min)
+      │   +1  elapsed ≥ WARNING_THRESHOLD_MS  (30 min, mutually exclusive with +3)
+      │   +2  blocking_session_id > 0
+      │   +2  is_blocking_others = 1  (sub-query, not Python join — point-in-time accurate)
+      │   +2  open_transaction_count > 0
+      │   +2  wait_type in CRITICAL_WAIT_TYPES (LCK_M_X, RESOURCE_SEMAPHORE, WRITELOG…)
+      │   +1  wait_type in ELEVATED_WAIT_TYPES (PAGEIOLATCH_*, CXPACKET, THREADPOOL…)
+      │   +1  logical_reads > 10,000,000
+      │   +1  cpu_time > 300,000ms (5 min)
+      │   +1  writes > 100,000
+      │   −2  maintenance command penalty (BACKUP, DBCC, ALTER INDEX, UPDATE STATISTICS…)
+      │   ASYNC_NETWORK_IO → BENIGN_WAIT_TYPES → zero score (client-side issue)
+      ├─ WARNING: score 3–4 | CRITICAL: score 5+
+      ├─ Only WARNING/CRITICAL rows passed to AI (IGNORE rows filtered before register_issue)
+      └─ register_issue(issues, "long_running_execution", resource_df=alertable_df)
+  │
+  └─ DETECTOR 9 — get_query_intelligence_evidence()    [detectors/query_intelligence.py]
+      ├─ Live AND historical mode (plan cache + missing index DMVs accumulate since restart;
+      │   Query Store history is fully durable)
+      ├─ Signal A — Missing indexes:
+      │   sys.dm_db_missing_index_details + _group_stats + _groups
+      │   Impact score = seeks × avg_cost × avg_improvement / 100
+      │   Threshold: impact_score ≥ 1,000,000 — structural and recurring
+      │   Returns: table, equality/inequality/include columns, impact score, query sample
+      ├─ Signal B — Plan instability (requires Query Store):
+      │   sys.query_store_query + _plan + _runtime_stats (last 7 days)
+      │   Threshold: ≥3 distinct plans AND worst/best avg_duration ratio ≥ 10×
+      │   AND ≥5 executions (avoids unreliable single-run stats)
+      │   Returns: query hash, plan count, best/worst avg ms, variance ratio, query sample
+      │   Graceful: if Query Store not enabled → empty DataFrame, prints info message
+      ├─ Signal C — Top resource consumers:
+      │   sys.dm_exec_query_stats + sys.dm_exec_sql_text (last 24h, ≥5 executions)
+      │   Returns: top 10 by total_logical_reads — avg reads/cpu/elapsed per execution
+      │   Excludes sys.* queries, cursor fetch overhead, system database queries
+      ├─ True if ANY signal has rows
+      └─ register_issue(issues, "query_intelligence", resource_df=qi_combined)
+          qi_combined.attrs carries missing_index_count, plan_instability_count,
+          top_resource_count so the AI prompt can render each signal section separately
+  │
+  ├─ DETECTOR 10 — get_tempdb_pressure_evidence()        [detectors/tempdb_pressure.py]
+  │   ├─ Live-only — tempdb state is ephemeral (same pattern as D8)
+  │   ├─ Signal A: sys.dm_db_session_space_usage — sessions >= 500MB in tempdb
+  │   │   + sys.dm_tran_version_store_space_usage — version store >= 10GB
+  │   ├─ Signal B: sys.dm_exec_requests WHERE wait_type IN ('PAGELATCH_EX','PAGELATCH_UP')
+  │   │            AND wait_resource LIKE '2:%' (tempdb allocation pages)
+  │   │            >= PAGELATCH_WAITER_THRESHOLD (3) concurrent waiters
+  │   └─ register_issue(issues, "tempdb_pressure", resource_df=td_combined)
+  │
+  └─ DETECTOR 11 — get_io_saturation_evidence()          [detectors/io_saturation.py]
+      ├─ Live-only — sys.dm_io_virtual_file_stats accumulates since last restart
+      ├─ Signal A: data files (type=0, db_id > 4) with avg_read_stall_ms > 20
+      │            or avg_write_stall_ms > 20 and num_of_ios >= MIN_IO_COUNT (100)
+      ├─ Signal B: sys.dm_exec_requests WHERE wait_type IN ('PAGEIOLATCH_EX','PAGEIOLATCH_SH')
+      │            AND database_id > 4 — >= 5 concurrent waiters
+      └─ register_issue(issues, "io_saturation", resource_df=io_combined)
+
+SUPPRESSION PHASE (Phase 1 — per issue, before any AI call)
+  │
+  └─ should_suppress(issue, recent_incidents) → (bool, reason_str)
+      ├─ Rule 1: MAINTENANCE_WINDOW — blanket suppression during configured hours
+      │   .env: MAINTENANCE_WINDOW_START=02:00, MAINTENANCE_WINDOW_END=04:00
+      │   Supports midnight-crossing windows (e.g. 22:00–02:00)
+      ├─ Rule 2: KNOWN_SLOW_JOBS — permanent suppression for listed job names
+      │   .env: SUPPRESS_JOB_NAMES=MonthEnd_Recon,Annual_Archival (case-insensitive)
+      │   Applied only to job_slowdown and contention_lock_blocking (not server-wide)
+      ├─ Rule 3: COOLDOWN — per job+type deduplication window
+      │   .env: SUPPRESS_COOLDOWN_MINUTES=120 (default, set 0 to disable)
+      │   Same job+type fired 60 min ago with 120-min cooldown → suppressed
+      ├─ Rule 4: MINIMUM_THRESHOLD — per-detector floor above built-in minimum
+      │   .env: D1_MIN_PCT_SLOWER=0 (default), D8_MIN_SCORE=3 (default)
+      └─ Every suppression logged to ops_audit.log + INSERT into public.alert_quality (Neon PG)
+
+ANALYSIS PHASE (per unsuppressed issue)
+  │
+  ├─ correlate_issues_by_time(issues) — union-find: groups issues whose time
+  │   windows overlap within TEMPORAL_CORRELATION_MINUTES tolerance
+  │
+  └─ For each issue:
+      ├─ find_historical_patterns(issue_type, job_name, event_start)
+      │   ├─ Query 1: same job + same issue type in last 30 days → recurring flag
+      │   ├─ Query 2: same issue type, all jobs in last 30 days → server-wide flag
+      │   └─ Query 3: same job at same hour-of-day → scheduled conflict flag
+      │
+      ├─ build_correlation_context() — lists concurrent issues in same time group
+      │
+      └─ analyze_with_ai() [or --no-ai placeholder]
+          ├─ Sanitize: hash logins/hosts, truncate SQL text, strip server identifiers
+          ├─ Build issue_description (resource issues lead with signal, not "0% slower")
+          ├─ retrieve_relevant_runbooks() — pgvector cosine (min_similarity=0.40, top_k=3)
+          │   Pre-filtered by ISSUE_TYPE_TO_RUNBOOK_TYPE mapping
+          ├─ build_ai_context() — 9-section structured prompt
+          ├─ LLMClient.complete() — provider-agnostic, 3 retries with exponential backoff
+          ├─ extract_json_object() — handles clean/fenced/prose-prefixed JSON responses
+          └─ _validate_ai_response() — schema enforcement, confidence normalisation (87→0.87)
+
+STORAGE PHASE
+  ├─ store_incident() → INSERT INTO public.incidents (Neon PostgreSQL)
+  └─ _record_alert_quality() → INSERT INTO public.alert_quality (Neon PostgreSQL)
+```
+
+---
+
+## 4. The 11 Detectors
+
+| # | Name | Trigger | Evidence Source | Synthetic Job Name |
+|---|---|---|---|---|
+| 1 | Job Slowdown | Current avg > 2× P50 baseline (≥10 runs) | `public.job_history` (Neon PG) | Actual job name |
+| 2 | Lock Contention | Active `LCK_M_*` or `blocking_session_id > 0` | `sys.dm_exec_requests` | `REALTIME_CONTENTION` |
+| 3 | Trending Jobs | Positive slope + ≥1.3× period avg, ≤2.0× | `public.job_history` (Neon PG) | Actual job name |
+| 4 | Deadlocks | Any deadlock event in last 2 hours | `system_health` ring buffer | `DEADLOCK_EVENT` |
+| 5 | Memory Pressure | `RESOURCE_SEMAPHORE` waiters or RAM > 92% | `sys.dm_exec_requests` + OS ring buffer | `MEMORY_PRESSURE` |
+| 6 | CPU Saturation | Avg SQL CPU > 80% or max > 95% (≥5 samples) | `RING_BUFFER_SCHEDULER_MONITOR` | `CPU_PRESSURE` |
+| 7 | CDC Log Pressure | Stuck CDC scan or log write latency > 5ms | `sys.dm_cdc_log_scan_sessions` + `sys.dm_io_virtual_file_stats` | `CDC_LOG_SCAN` |
+| 8 | Long-Running Execution | Active session ≥ 30 min with severity score ≥ 3 | `sys.dm_exec_requests` + `sys.dm_exec_sessions` | `LONG_RUNNING_EXECUTION` |
+| 9 | Query Intelligence | High-impact missing index (impact score ≥ 100k, correct formula), OR plan instability (≥3 plans, ≥10× variance), OR high-read queries (>50k avg reads/exec) | `sys.dm_db_missing_index_*` + `sys.dm_exec_query_stats` + `sys.query_store_*` | `QUERY_INTELLIGENCE` |
+| 10 | tempdb Pressure | Session tempdb usage ≥ 500MB, OR version store ≥ 10GB, OR ≥ 3 PAGELATCH_EX/UP waiters on tempdb alloc pages | `sys.dm_db_session_space_usage` + `sys.dm_tran_version_store_space_usage` + `sys.dm_exec_requests` | `TEMPDB_PRESSURE` |
+| 11 | Storage I/O Saturation | Data file read or write stall > 20ms avg per IO, OR ≥ 5 PAGEIOLATCH_EX/SH waiters on user database data pages | `sys.dm_io_virtual_file_stats` + `sys.dm_exec_requests` | `IO_SATURATION` |
+| 12 | Table Bloat (PostgreSQL) | dead_pct ≥ 20% AND table ≥ 50k rows AND ≥ 50MB AND ≥ 10k writes — MVCC dead tuple accumulation | `pg_stat_user_tables.n_dead_tup` | `TABLE_BLOAT` |
+| 13 | Vacuum Lag + XID Wraparound (PostgreSQL) | Sub-A: n_mod_since_analyze > 10% AND hours_since_analyze > 48h. Sub-B: age(relfrozenxid) > 500M XIDs (CRITICAL: > 1.5B) | `pg_stat_user_tables` + `pg_class.relfrozenxid` | `VACUUM_LAG` |
+
+### Detector 3 — Trending Jobs: the slope calculation
+
+```
+slope = (n × Σ(xy) − Σx × Σy) / (n × Σ(x²) − (Σx)²)
+```
+
+`x` = run number (ROW_NUMBER by run_date), `y` = duration_seconds. Implemented entirely in T-SQL window functions — no Python-side aggregation. Fires when slope > 0 AND latest run ≥ 1.3× period average AND ≤ 2.0×. Uses `LAST_VALUE()` for the latest run — not `MAX()`, which would return the historical worst rather than the most recent. Surfaces slow-burn degradation 2–5 days before it becomes an incident.
+
+### Detector 8 — Severity scoring: why multiple signals are required
+
+A session running for 90 minutes alone scores 3 (WARNING). A backup running for 3 hours scores 1 (IGNORE — maintenance penalty applied). A session running 87 minutes while blocking three others and holding an open transaction scores 9 (CRITICAL). The design requires *concurrent* risk signals before a high-severity alert fires — preventing routine maintenance from generating noise while still surfacing genuinely dangerous sessions.
+
+### Wait type diagnostic guide
+
+| Wait Type | Meaning | Relevant Detector |
+|---|---|---|
+| `LCK_M_*` | Session waiting for a lock held by another session | D2 (contention) + D8 (long-running) |
+| `RESOURCE_SEMAPHORE` | Session waiting for memory grant before executing | D5 (memory) + D8 |
+| `SOS_SCHEDULER_YIELD` | Thread gave up CPU quantum — scheduler overloaded | D6 (CPU) |
+| `WRITELOG` | Session waiting for log write to complete | D7 (CDC) or heavy DML |
+| `CXCONSUMER` | Parallel query thread waiting — often downstream of CDC stall | D7 (cascade) |
+| `ASYNC_NETWORK_IO` | Client not consuming results fast enough — server not at fault | D8: BENIGN (zero score) |
+
+**Key diagnostic rule:** `cpu_time << elapsed_time` with no blocking = memory starvation (D5). `cpu_time ≈ elapsed_time` = genuinely doing work (D6 or query tuning). This distinction is baked into the AI prompt's diagnostic rules.
+
+### Detector 9 — Query Intelligence: three signals (v3.3.1 — bug fixes applied)
+
+Detector 9 answers a different question from the other eight: not "what is failing right now" but "what structural problems are causing these failures to recur."
+
+**Bugs fixed in v3.3.1:**
+- Signal A: removed erroneous LEFT JOIN to `sys.dm_exec_cached_plans` (no link predicate — near-Cartesian product on busy servers)
+- Signal A: corrected impact formula to `avg_total_user_cost × avg_user_impact × (seeks + scans) / 100` (previous version omitted `avg_total_user_cost`, understating scores 10–10,000×). Threshold recalibrated from 1,000,000 → 100,000 for the correct formula.
+- Signal B: inner subquery now aggregates `query_store_runtime_stats` per `plan_id` for the 7-day window before computing cross-plan variance, preventing stale intervals from inflating the ratio.
+- Signal C: replaced `SELECT TOP (?)` (invalid T-SQL) with `SELECT TOP 10` (literal). Added `WHERE avg_logical_reads > HIGH_AVG_READS` so Signal C only fires on genuinely expensive queries, not on every healthy server with any plan cache entries.
+
+If Query Store is not enabled, Signal B returns empty — D9 still fires on Signal A or C alone.
+
+### Detector 10 — tempdb Pressure: two signals
+
+Detector 10 fires when tempdb is under pressure — a server-wide stall where every query slows simultaneously, CPU is moderate, and no blocking exists. None of D1–D9 catches this.
+
+**Signal A** — session/task space usage and version store:
+- Any session allocating ≥ 500MB to tempdb (sort/hash spill from wrong cardinality estimate)
+- Version store ≥ 10GB (long-running snapshot transaction blocking cleanup — queries traverse long version chains)
+
+**Signal B** — PAGELATCH contention on tempdb allocation pages:
+- ≥ 3 sessions simultaneously waiting on PAGELATCH_EX/UP with `wait_resource LIKE '2:%'`
+- Structural configuration problem: too few tempdb files for the CPU core count. Fix: add tempdb data files (one per core, up to 8).
+
+**What it does not duplicate:** D5 (RESOURCE_SEMAPHORE — waiting to start) vs D10 (spill during execution). D10 is live-only — tempdb state is ephemeral.
+
+### Detector 11 — Storage I/O Saturation: two signals
+
+Detector 11 fires when the underlying storage for SQL Server data files is saturated — failing disk, overloaded SAN, undersized storage tier. ALL queries slow simultaneously. None of D1–D10 catches data file I/O saturation.
+
+**Signal A** — data file stall times:
+- Any user database data file with avg read or write stall > 20ms per IO (the established SQL Server I/O health boundary: < 5ms healthy, 5–20ms degraded, > 20ms saturated)
+- Only data files (type = 0); excludes log files (D7's domain) and tempdb (D10's domain)
+
+**Signal B** — active PAGEIOLATCH waiters:
+- ≥ 5 sessions simultaneously waiting on PAGEIOLATCH_EX or PAGEIOLATCH_SH on user database data pages
+- Live confirmation that storage pressure is active right now, not just historically
+
+**What it does not duplicate:** D7 (log files under CDC pressure) vs D11 (data files, all databases). D10 (PAGELATCH on tempdb alloc pages `2:*`) vs D11 (PAGEIOLATCH on user data pages, `database_id > 4`). D11 is live-only.
+
+### Detector 9 — Query Intelligence: three signals
+
+Detector 9 answers a different question from the other eight: not "what is failing right now" but "what structural problems are causing these failures to recur."
+
+**Signal A — High-impact missing indexes**
+SQL Server records every query where the optimizer wanted an index that did not exist, including an estimated impact score (seeks × avg_cost × avg_improvement / 100). The threshold of 1,000,000 represents roughly 50,000 seeks at moderate cost — structural and recurring, not a one-off. The AI receives the table name, equality/inequality/include columns, impact score, and a sample of the query text so it can reason about whether the index is worth adding or whether the query should be rewritten instead. Every index adds write-amplification cost — this is why the DBA judgment call, not an automatic action, is the right outcome.
+
+**Signal B — Plan instability (Query Store required)**
+A query with 3+ distinct execution plans in the last 7 days where the worst plan is 10× slower than the best indicates parameter sniffing, stale statistics, or ad-hoc plan storms. Two plans for the same query is normal; three or more means the optimizer cannot settle on a stable strategy.
+
+**Signal C — Top resource consumers**
+The top 10 queries by total logical reads in the last 24 hours from `sys.dm_exec_query_stats`, regardless of which job or application submitted them. These are queries that consume the most I/O but may never appear in a slow-job alert because each individual run is fast — the volume is the problem.
+
+**What it does not duplicate:**
+
+| Existing detector | What it covers | Why D9 is different |
+|---|---|---|
+| D1, D3 (job slowdown/trending) | Job duration vs baseline | D9 is query-level, not job-level |
+| D2 (blocking) | Active lock contention right now | D9 looks at historical query cost |
+| D8 (long-running) | A session running too long right now | D9 identifies WHY sessions run long repeatedly |
+
+If Query Store is not enabled, Signal B returns empty — D9 still fires on Signal A or C alone.
+
+### Time-bounded blocking: why it matters
+
+Detector 1 uses `get_blocking_for_window()` to scope blocking evidence to the job's exact execution window. A blocking chain that started *after* the job finished cannot be causal, but a naive DMV query includes it anyway. The timing verdict is injected into the AI prompt as `blocking_timing_note`:
+
+- `"Concurrent: blocking active during job window"` → AI treats blocking as primary hypothesis
+- `"Post-event: blocking N min after job completed (unrelated)"` → AI deprioritises blocking
+
+---
+
+## 5. Alert Quality — Phase 1 & 2
+
+Phase 1 added suppression rules. Phase 2 added measurement. Together they answer: *are these alerts worth acting on?*
+
+### Suppression rules (`AI_SQL_Analyzer/quality/suppression.py`)
+
+`should_suppress(issue, recent_incidents)` is a pure function — no database calls, fully testable. Four rules evaluated in priority order:
+
+| Rule | `.env` setting | Behaviour |
+|---|---|---|
+| Maintenance window | `MAINTENANCE_WINDOW_START=02:00`, `MAINTENANCE_WINDOW_END=04:00` | Blanket suppression; supports midnight-crossing windows |
+| Known slow jobs | `SUPPRESS_JOB_NAMES=MonthEnd_Recon,Annual_Archival` | Case-insensitive; job-scoped detectors only |
+| Cooldown | `SUPPRESS_COOLDOWN_MINUTES=120` | Per job+type pair; set 0 to disable |
+| Minimum threshold | `D1_MIN_PCT_SLOWER=0`, `D8_MIN_SCORE=3` | Raises alert floor above detector minimum |
+
+Every suppression is written to `ops_audit.log` with its reason and inserted into `public.alert_quality` in Neon PostgreSQL (action=`suppressed`).
+
+### Quality report
+
+```bash
+python detect_issues.py --quality-report
+python detect_issues.py --quality-report --quality-days 7
+```
+
+Reports: suppression rate, mean AI confidence per issue type, detector activity (zero activity for 14+ days raises a flag), repeat offenders (same job+type > 3 occurrences), and precision once operator feedback is recorded.
+
+### Recording feedback
+
+```bash
+python -m AI_SQL_Analyzer.quality.feedback --list --days 7
+python -m AI_SQL_Analyzer.quality.feedback --incident-id 47 --result false_positive
+python -m AI_SQL_Analyzer.quality.feedback --incident-id 48 --result true_positive --notes "CDC restart fixed it"
+```
+
+Valid results: `true_positive`, `false_positive`, `noise`.
+
+### public.alert_quality schema (Neon PostgreSQL)
+
+| Column | Purpose |
+|---|---|
+| `recorded_at` | UTC timestamp |
+| `incident_id` | FK to public.incidents (NULL for suppressed) |
+| `issue_type` | Detector type |
+| `job_name` | Job or synthetic name |
+| `action` | `fired` or `suppressed` |
+| `suppression_reason` | Populated when action=suppressed |
+| `severity_score` | D8 score (NULL for other detectors) |
+| `confidence_score` | AI confidence when action=fired |
+| `operator_feedback` | `true_positive` / `false_positive` / `noise` |
+| `feedback_notes` | Free text from operator |
+
+---
+
+## 6. The AI Analysis Pipeline
+
+### LLM abstraction layer
+
+All API calls go through `AI_SQL_Analyzer/ai/llm_client.py`:
+
+```python
+llm = LLMClient()                      # reads CLAUDE_PROVIDER env var (default: anthropic)
+llm = LLMClient(provider="anthropic")
+llm = LLMClient(provider="openai")     # zero code changes required
+```
+
+Switch provider at runtime:
+```bash
+CLAUDE_PROVIDER=openai CLAUDE_MODEL=gpt-4o python detect_issues.py
+```
+
+### Response validation (`_validate_ai_response`)
+
+Every AI response is validated before `store_incident()` is called:
+
+| Field | Rule |
+|---|---|
+| `root_cause` | Coerced to `str`, truncated to 500 chars |
+| `confidence` | Float in [0.0, 1.0]. Values ≥ 2.0 treated as percentages (87 → 0.87). Values in (1.0, 2.0) clamped to 1.0 |
+| `evidence` | Must be `list[str]`. A bare string is wrapped. Wrong type returns `[]` |
+| `recommended_actions` | Same rules as evidence |
+
+Schema violations are logged to `ops_audit.log`. `extract_json_object()` guarantees parseable JSON on every code path — prose-prefixed and code-fenced responses are handled; malformed responses produce a safe fallback and a `PARSE_FAILURE` log entry.
+
+### Cost tracking
+
+`llm_client.py` logs estimated cost per call:
+```
+API_CALL OK | provider=anthropic | model=claude-sonnet-4-20250514
+  | issue=job_slowdown | job=Daily_ETL_Load
+  | in_tokens=3842 | out_tokens=612 | est_cost_usd=$0.0208
+```
+
+### Prompt structure (9 sections)
+
+```
+1. ROLE + DIAGNOSTIC RULES
+   "You are a senior SQL Server performance engineer..."
+   10 rules: blocking-first hypothesis, memory vs CPU distinction,
+   CDC as log-holder, cross-DB root cause, plan regression signals
+
+2. REASONING ORDER
+   10-step framework: what changed → blocking? → memory? → CPU? →
+   CDC? → other DB? → plan regression? → data growth? → pattern? → first action?
+
+3. INCIDENT SUMMARY
+   issue_type, job_name, current/baseline, pct_slower
+   Resource issues lead with the resource signal (not "0% slower")
+
+4. TEMPORAL COHERENCE ANALYSIS  (when available)
+   - Blocking timing verdict: concurrent vs post-event
+   - Concurrent issues: other detectors in same time window
+   - Historical patterns: recurrence data from public.incidents (Neon PG)
+
+5. QUERY REGRESSION DETAIL  (when QueryMetrics populated)
+   query_id, before/after duration, plan_id before/after, plan variant count
+   plan_count > 1 → labelled "POSSIBLE PARAMETER SNIFFING"
+
+6. BLOCKING/LOCK EVIDENCE  (sanitised, ≤8 sessions)
+   Cross-DB blocks explicitly flagged with instruction to investigate
+   the blocker's database, not the current job's database
+
+7. RESOURCE PRESSURE EVIDENCE  (type-specific format per detector)
+   deadlock: event timestamps, SPID pairs, contested object, truncated queries
+   memory:   server RAM%, sessions waiting, requested/granted KB
+   cpu:      avg/max CPU%, high-CPU sessions with wait type
+   cdc:      stuck scan sessions, log I/O latency, fix path
+   long_running: pre-scored rows with severity_score + reason_flags
+
+8. SERVER CONTEXT  (cross-DB resource consumption, live mode only)
+   CPU ms, logical reads, sessions with waits, avg log write ms per database
+   Job's own database marked "← THIS JOB'S DATABASE"
+
+9. RELEVANT RUNBOOKS  (pgvector cosine, 0.40 floor, top 3)
+   No runbook is better than a wrong runbook — 0.40 is the floor
+
+OUTPUT: raw JSON only — root_cause, confidence, evidence[], recommended_actions[]
+```
+
+### Issue-type to runbook mapping
+
+```python
+# SQL Server runbook mapping
+ISSUE_TYPE_TO_RUNBOOK_TYPE = {
+    "job_slowdown":             "job_performance",
+    "contention_lock_blocking": ["blocking", "data_loading_contention"],
+    "query_regression":         ["query_performance", "io_performance"],
+    "plan_regression":          "plan_regression",
+    "deadlock":                 "deadlock",
+    "memory_pressure":          "memory_pressure",
+    "cpu_pressure":             "cpu_pressure",
+    "cdc_log_pressure":         "cdc_log_pressure",
+    "long_running_execution":   "long_running_execution",
+    "query_intelligence":       ["query_performance", "io_performance"],  # D9
+    "tempdb_pressure":          ["tempdb_pressure", "io_performance"],     # D10
+    "io_saturation":            "io_performance",                           # D11
+}
+
+# PostgreSQL runbook mapping (engine=postgresql path)
+PG_ISSUE_TYPE_TO_RUNBOOK_TYPE = {
+    "contention_lock_blocking": ["blocking", "pg_query_performance"],
+    "deadlock":                 "blocking",
+    "memory_pressure":          "pg_memory_pressure",
+    "cpu_pressure":             "pg_cpu_pressure",
+    "cdc_log_pressure":         "wal_replication",
+    "long_running_execution":   "long_running_execution",
+    "query_intelligence":       "pg_query_performance",
+    "tempdb_pressure":          "pg_temp_pressure",
+    "io_saturation":            "pg_io_performance",
+    "pg_table_bloat":           "pg_table_bloat",   # D12
+    "pg_vacuum_lag":            "pg_vacuum_lag",    # D13
+}
+```
+
+A list value means the vector search spans multiple categories — highest-similarity match across all listed categories wins.
+
+---
+
+## 7. Historical Mode — `--date` and `--date-range`
+
+### Single date replay
+
+```bash
+python detect_issues.py --date 2026-02-11
+```
+
+Every detector switches from live DMVs to snapshot tables:
+
+| Detector | Live source | Historical source |
+|---|---|---|
+| Blocking (D2) | `sys.dm_exec_requests` | `public.snapshot_blocking` (Neon PG) |
+| Deadlocks (D4) | `system_health` ring buffer | `public.snapshot_deadlocks` (Neon PG) |
+| Memory (D5) | `sys.dm_exec_requests` + OS ring buffer | `public.snapshot_memory_pressure` (Neon PG) |
+| CPU (D6) | `RING_BUFFER_SCHEDULER_MONITOR` | `public.snapshot_cpu_pressure` (Neon PG) |
+| CDC (D7) | `sys.dm_cdc_log_scan_sessions` | `public.snapshot_cdc_log_pressure` (Neon PG) |
+| Long-Running (D8) | `sys.dm_exec_requests` (live only) | Returns empty silently — session state ephemeral |
+| Server context | `sys.dm_exec_requests` (cross-db) | Not snapshotted — returns empty |
+| Job Slowdown (D1, D3) | `public.job_history` (Neon PG) | `public.job_history` — already persisted in Neon, no switch needed |
+| Query Intelligence (D9) | `sys.dm_db_missing_index_*` + `sys.dm_exec_query_stats` + Query Store | Same DMVs — plan cache + missing index state accumulates since last restart; Query Store is durable |
+| tempdb Pressure (D10) | `sys.dm_db_session_space_usage` + `sys.dm_exec_requests` | Live-only — tempdb state is ephemeral; returns empty silently in historical mode |
+| I/O Saturation (D11) | `sys.dm_io_virtual_file_stats` + `sys.dm_exec_requests` | Live-only — stall counters reflect current state since last restart; no snapshot table |
+
+**Why D8 has no historical mode:** `sys.dm_exec_requests` only holds a session's state while it is running. Once it ends, the data is gone. D8 returns an empty DataFrame silently in historical mode, consistent with how `get_cross_database_pressure()` handles the same constraint.
+
+### Date-range replay
+
+```bash
+python detect_issues.py --date-range 2026-02-11:2026-02-13
+```
+
+Runs the full detection loop for each date in the range sequentially. Results are stored to `public.incidents` (Neon PG) for each date. Useful for post-incident reviews and populating enough history for `--quality-report` to produce meaningful numbers.
+
+### UTC offset correction
+
+Snapshot times are stored in UTC in Neon PostgreSQL. `public.job_history.run_date` (ingested from SQL Server Agent) is SQL Server local time. On non-UTC servers these will be misaligned. Set `DB_UTC_OFFSET_HOURS` in `.env`:
+
+```ini
+DB_UTC_OFFSET_HOURS=-5    # EST: -5, CST: -6, MST: -7, PST: -8, UTC: 0
+```
+
+`get_blocking_for_window()` corrects this by shifting `event_start/end` to UTC before querying `public.snapshot_blocking` (Neon PG).
+
+---
+
+## 8. Demo Mode — `--demo`
+
+Runs the full AI analysis pipeline against 7 synthetic incidents from `tests/fixtures/demo_incidents.py`. No SQL Server connection required. No API key required for prompt preview.
+
+```bash
+python detect_issues.py --demo --no-ai    # prints all 7 prompts — no API, no DB
+python detect_issues.py --demo            # runs real AI analysis (requires API key)
+```
+
+Results are **not stored** to `public.incidents` — demo mode is read-only by design.
+
+The 7 incidents cover all detector types: job slowdown with blocking and Query Store data, lock contention, trending early warning, deadlock, memory pressure, CPU saturation, and a long-running session with score=9 (CRITICAL). They use sanitised login formats (`user_a1b2c3d4`) so output matches a real run exactly.
+
+---
+
+## 9. Snapshot Collection — collect_snapshots.py
+
+> **All snapshot data is written to Neon PostgreSQL (`opsinsights_kb`) — not to the monitored SQL Server.**
+> `collect_snapshots.py` reads from the monitored database and writes exclusively to Neon.
+
+| Neon PostgreSQL table | Source (SQL Server) | Source (PostgreSQL target) | What it stores |
+|---|---|---|---|
+| `public.snapshot_blocking` | `sys.dm_exec_requests` | `pg_stat_activity + pg_blocking_pids()` | Active blocking chains and lock waits |
+| `public.snapshot_deadlocks` | `system_health` ring buffer | Mutual lock wait detection | Deadlock events (deduplicated by event timestamp) |
+| `public.snapshot_memory_pressure` | `sys.dm_exec_requests` + OS ring buffer | `pg_stat_bgwriter` | Memory waiters + server RAM state |
+| `public.snapshot_cpu_pressure` | `RING_BUFFER_SCHEDULER_MONITOR` | `pg_stat_activity` active sessions | CPU % history + high-CPU sessions |
+| `public.snapshot_cdc_log_pressure` | `sys.dm_cdc_log_scan_sessions` + `sys.dm_io_virtual_file_stats` | N/A (SQL Server only) | CDC scan state + log I/O latency |
+| `public.snapshot_replication_lag` | N/A (PostgreSQL only) | `pg_stat_replication + pg_replication_slots` | WAL replication lag + inactive slot count |
+
+**D8 (long_running_execution) is intentionally not snapshotted** — see Section 7.
+
+All `snapshot_time` columns are stored in UTC using `datetime.now(timezone.utc)`. This is required for `get_blocking_for_window()` to correctly align snapshot data in Neon PG with `public.job_history.run_date` when `DB_UTC_OFFSET_HOURS` is set.
+
+**Data retention:** snapshot tables live in Neon PostgreSQL. Use Neon's built-in retention controls or schedule a periodic `DELETE FROM public.snapshot_blocking WHERE snapshot_time < NOW() - INTERVAL '30 days'` (repeat for each snapshot table). The legacy `cleanup_snapshots.sql` (SQL Server T-SQL) no longer applies — there are no snapshot tables on SQL Server.
+
+**Engine guards:** all collectors check `@@VERSION` for "SQL Server" before running. The CDC collector additionally checks `sys.databases.is_cdc_enabled = 1`. Failures are silent — no error, no insert.
+
+---
+
+## 10. Knowledge Base — setup_knowledge_base.py
+
+Run once to load 22 runbooks into PostgreSQL with semantic vector embeddings.
+
+```bash
+python setup_knowledge_base.py           # initial load
+python setup_knowledge_base.py --force   # drop and rebuild
+```
+
+Embeds each runbook using `all-MiniLM-L6-v2` (384 dimensions, ~90MB download on first run). Retrieval uses pgvector cosine similarity. Minimum similarity threshold: **0.40** — if no runbook scores above this, no runbook is sent to the AI. A wrong runbook is worse than no runbook.
+
+### Runbook categories (22 issue types — 14 SQL Server, 8 PostgreSQL)
+
+| issue_type | Runbook title |
+|---|---|
+| `job_performance` | SQL Agent Job Slowdown — Triage and Resolution |
+| `blocking` | Blocking and Lock Contention — Active Session Triage |
+| `data_loading_contention` | Reports Slow During Fact Table Refresh — ETL/Read Contention |
+| `query_performance` | Query Plan Regression — Plan ID Changed, Duration Spiked |
+| `query_performance` | Parameter Sniffing — Multiple Plan Variants |
+| `query_performance` | Batch Validation Slows with Historical Data Growth |
+| `io_performance` | High Logical Reads Spike — Table Scan Replacing Index Seek |
+| `plan_regression` | Execution Plan Forced or Regressed After Statistics Update |
+| `deadlock` | Deadlock — Circular Lock Dependency Between Sessions |
+| `memory_pressure` | Memory Grant Pressure — RESOURCE_SEMAPHORE Wait |
+| `cpu_pressure` | CPU Saturation — Server-Wide Throughput Degradation |
+| `cdc_log_pressure` | CDC Log Scan Lag — WRITELOG Pressure and Log I/O Saturation |
+| `long_running_execution` | Long-Running Execution — High-Risk Active Session Triage |
+| `tempdb_pressure` | tempdb Pressure — Sort/Hash Spills and PAGELATCH Contention |
+| `io_performance` | Storage I/O Saturation — Data File Stall and PAGEIOLATCH Pressure |
+| **PostgreSQL runbooks** | |
+| `wal_replication` | WAL Replication Lag — Replica Behind and Inactive Slot Risk |
+| `pg_memory_pressure` | PostgreSQL Memory Pressure — bgwriter and shared_buffers Tuning |
+| `pg_cpu_pressure` | PostgreSQL CPU Pressure — Active Sessions and Autovacuum Saturation |
+| `pg_query_performance` | PostgreSQL Query Intelligence — Seq Scans, Plan Instability, Stale Stats, Index Pressure |
+| `pg_temp_pressure` | PostgreSQL Temporary Space Pressure — work_mem Spills to Disk |
+| `pg_io_performance` | PostgreSQL I/O Saturation — Cache Miss Ratio and bgwriter Pressure |
+| `pg_table_bloat` | PostgreSQL Table Bloat — MVCC Dead Tuples Accumulating |
+| `pg_vacuum_lag` | PostgreSQL Vacuum Lag — Autovacuum Behind Schedule or XID Wraparound Risk |
+
+---
+
+## 11. Prerequisites & Installation
+
+| Requirement | Version | Notes |
+|---|---|---|
+| Python | 3.10+ | Required for `type \| None` union syntax |
+| SQL Server | 2016+ | `PERCENTILE_CONT` and `system_health` XE required |
+| PostgreSQL | 13+ | With `pgvector` extension installed |
+| ODBC Driver | 17 or 18 | "ODBC Driver 17 for SQL Server" |
+
+```bash
+python -m venv venv
+venv\Scripts\activate          # Windows
+source venv/bin/activate       # Linux / macOS
+pip install -r requirements.txt
+```
+
+**Dependencies:**
+
+| Package | Purpose |
+|---|---|
+| `python-dotenv` | Loads `.env` credentials |
+| `pyodbc` | SQL Server connectivity |
+| `pandas` | DMV result processing |
+| `psycopg2-binary` | PostgreSQL connectivity |
+| `sentence-transformers` | Runbook embedding (all-MiniLM-L6-v2, ~90MB on first run) |
+| `anthropic` | Claude API client |
+
+---
+
+## 12. Configuration — .env Reference
+
+```ini
+# ── SQL Server ────────────────────────────────────────────────────────────────
+DB_SERVER=MYSERVER,1433           # host,port
+DB_NAME=OpsInsights
+DB_USER=opsinsights_svc           # dedicated login — NEVER sa
+DB_PASSWORD=<strong-password>
+DB_ENCRYPT=yes
+# DB_TRUST_CERT: MUST be no in production — validates the server certificate.
+# Set yes ONLY for local dev with a self-signed certificate.
+DB_TRUST_CERT=no
+DB_ODBC_DRIVER=ODBC Driver 17 for SQL Server
+
+# ── SQL Server authentication mode ────────────────────────────────────────────
+# DB_AUTH_MODE: sql (default) | windows | azuread
+# sql       — standard SQL login (DB_USER + DB_PASSWORD required)
+# windows   — Windows Integrated Auth (no password stored)
+# azuread   — Azure AD (sub-mode in DB_AAD_MODE: password | msi | integrated)
+DB_AUTH_MODE=sql
+# DB_AAD_MODE=msi             # only used when DB_AUTH_MODE=azuread
+
+# ── SQL Server timezone (for historical mode) ─────────────────────────────────
+DB_UTC_OFFSET_HOURS=0             # EST=-5, CST=-6, MST=-7, PST=-8, UTC=0
+
+# ── PostgreSQL (runbook knowledge base) ───────────────────────────────────────
+PG_HOST=localhost
+PG_PORT=5432
+PG_DATABASE=opsinsights_kb
+PG_USER=opsinsights_ro
+PG_PASSWORD=<strong-password>
+PG_SSLMODE=disable                # set require for non-localhost
+
+# ── Anthropic / OpenAI ────────────────────────────────────────────────────────
+ANTHROPIC_API_KEY=sk-ant-...
+CLAUDE_MODEL=claude-sonnet-4-20250514
+CLAUDE_PROVIDER=anthropic         # or openai (requires OPENAI_API_KEY)
+# OPENAI_API_KEY=sk-...           # only needed when CLAUDE_PROVIDER=openai
+
+# ── Cross-incident memory tuning ──────────────────────────────────────────────
+INCIDENT_LOOKBACK_DAYS=7          # how far back to search for prior incidents
+INCIDENT_MEMORY_TOP_N=5           # max prior incidents to include in prompt
+TEMPORAL_CORRELATION_MINUTES=15   # overlap tolerance for issue time-grouping
+
+# ── Alert suppression (Phase 1) ───────────────────────────────────────────────
+SUPPRESS_COOLDOWN_MINUTES=120     # cooldown between same job+type alerts (0=disable)
+SUPPRESS_JOB_NAMES=               # comma-separated job names to permanently suppress
+MAINTENANCE_WINDOW_START=         # HH:MM 24h — blank = no window
+MAINTENANCE_WINDOW_END=           # HH:MM 24h — supports midnight-crossing windows
+D1_MIN_PCT_SLOWER=0               # extra % above 2× threshold before D1 alerts
+D8_MIN_SCORE=3                    # minimum D8 severity score (3=WARNING+, 5=CRITICAL only)
+
+# ── Security ──────────────────────────────────────────────────────────────────
+MASK_DB_NAMES=false               # set true to hash database names in AI prompts
+
+# ── Quality report (Phase 2) ──────────────────────────────────────────────────
+QUALITY_INACTIVITY_DAYS=14        # days of zero activity before detector flagged
+QUALITY_REPEAT_THRESHOLD=3        # recurrences before job flagged as repeat offender
+
+# ── Notifications ─────────────────────────────────────────────────────────────
+SLACK_WEBHOOK_URL=https://hooks.slack.com/services/...
+EMAIL_SMTP_HOST=smtp.gmail.com
+EMAIL_SMTP_PORT=587
+EMAIL_FROM=opsinsights@example.com
+EMAIL_TO=dba-team@example.com
+EMAIL_PASSWORD=<app-password>
+
+# ── Debug ─────────────────────────────────────────────────────────────────────
+DEBUG=false                       # set true to print server/DB info at startup
+```
+
+---
+
+## 13. Database Setup
+
+### SQL Server — service account only (no table migrations)
+
+The monitored SQL Server is **read-only**. All data is stored in Neon PostgreSQL. The only SQL Server setup needed is granting two permissions to the service account:
+
+```bash
+# Run as sysadmin — grants exactly what opsinsights_svc needs:
+#   VIEW SERVER STATE  — all DMV-based detectors (D1-D11)
+#   SQLAgentReaderRole — ingest job history into Neon (D1, D3)
+SQLCMD -S <server> -i SECURITY_login.sql
+```
+
+> `007_security_reference.sql` contains the GRANT statements and a verification query. Run the verification as `opsinsights_svc` to confirm both permissions in under 30 seconds. **No other SQL Server migrations are needed** — all incident, snapshot, alert, and job history tables now live in Neon PostgreSQL. Old SQL Server migration files are preserved in `database/sqlserver_archive/` for reference only.
+
+### Neon PostgreSQL — all persistent tables live here
+
+```bash
+# Step 1 — create schema objects (runbooks table + roles)
+psql -U opsinsights_admin -d opsinsights_kb -f Postgreql_object.sql
+
+# Step 2 — apply repository migrations
+#   Creates all 14 tables: incidents, alert_quality, job_history, query_metrics,
+#   schema_migrations, monitored_targets, ingestion_watermarks, runbooks,
+#   snapshot_blocking, snapshot_deadlocks, snapshot_memory_pressure,
+#   snapshot_cpu_pressure, snapshot_cdc_log_pressure, snapshot_replication_lag
+psql -U opsinsights_admin -d opsinsights_kb -f database/postgresql/001_repository_schema.sql
+psql -U opsinsights_admin -d opsinsights_kb -f database/postgresql/002_fix_monitored_targets_unique_key.sql
+psql -U opsinsights_admin -d opsinsights_kb -f database/postgresql/003_add_postgresql_snapshot_columns.sql
+psql -U opsinsights_admin -d opsinsights_kb -f database/postgresql/004_create_snapshot_replication_lag.sql
+
+# Step 3 — load 22 runbooks
+python setup_knowledge_base.py
+
+# Or let preflight handle steps 2-3 automatically:
+python preflight_setup.py --apply
+```
+
+### Verify
+
+```bash
+python detect_issues.py --no-ai
+# Expected: ✅ Schema check passed: public.incidents (Neon PG) has all required columns.
+```
+
+### public.incidents (Neon PostgreSQL) — required columns
+
+`validate_schema()` checks for these in Neon PostgreSQL at every startup and prints the full DDL if any are missing:
+
+| Column | Type | Purpose |
+|---|---|---|
+| `id` | INT IDENTITY PK | Auto-increment row key |
+| `created_at` | DATETIME2(7) DEFAULT SYSUTCDATETIME() | UTC creation time |
+| `incident_type` | VARCHAR(100) NOT NULL | Detector issue type |
+| `job_name` | VARCHAR(200) NULL | SQL Agent job name or synthetic name |
+| `current_duration` | FLOAT NULL | Duration at incident time (seconds) |
+| `baseline_duration` | FLOAT NULL | Historical baseline (seconds) |
+| `root_cause` | NVARCHAR(500) NULL | AI-generated root cause |
+| `confidence_score` | FLOAT NULL | AI confidence (0.0–1.0) |
+| `evidence` | NVARCHAR(MAX) NULL | JSON array of evidence strings |
+| `recommended_actions` | NVARCHAR(MAX) NULL | JSON array of DBA steps |
+| `ai_model` | VARCHAR(100) NULL | Model identifier |
+| `event_start` | DATETIME2(7) NULL | When the underlying event started |
+| `event_end` | DATETIME2(7) NULL | When the underlying event ended |
+
+---
+
+## 14. Running the System
+
+```bash
+python detect_issues.py                           # live analysis
+python detect_issues.py --date 2026-02-11         # historical replay — single date
+python detect_issues.py --date-range 2026-02-11:2026-02-13  # replay date range
+python detect_issues.py --no-ai                   # detection only, no API key needed
+python detect_issues.py --demo                    # AI against synthetic incidents (no DB)
+python detect_issues.py --demo --no-ai            # print prompts only (no API, no DB)
+python detect_issues.py --quality-report          # alert quality metrics (last 30 days)
+python detect_issues.py --quality-report --quality-days 7
+
+python collect_snapshots.py                       # manual snapshot run
+python setup_knowledge_base.py --force            # rebuild runbook embeddings
+python preflight_setup.py --apply                 # apply pending migrations
+python preflight_setup.py --check-only            # validate without changing anything
+python run_tests.py                               # run all 289 unit tests
+
+python -m AI_SQL_Analyzer.quality.feedback --list          # list recent alerts
+python -m AI_SQL_Analyzer.quality.feedback --incident-id 47 --result false_positive
+```
+
+---
+
+## 15. Scheduling
+
+### Snapshot collector — SQL Server Agent (every 5 minutes)
+
+```sql
+EXEC sp_add_job @job_name = N'AI_SQL_Analyzer_SnapshotCollector';
+EXEC sp_add_jobstep
+    @job_name    = N'AI_SQL_Analyzer_SnapshotCollector',
+    @step_name   = N'Collect',
+    @subsystem   = N'CmdExec',
+    @command     = N'C:\Python310\python.exe C:\AI_SQL_Analyzer\collect_snapshots.py';
+EXEC sp_add_schedule
+    @schedule_name        = N'Every5Minutes',
+    @freq_type            = 4,
+    @freq_interval        = 1,
+    @freq_subday_type     = 4,
+    @freq_subday_interval = 5;
+EXEC sp_attach_schedule
+    @job_name      = N'AI_SQL_Analyzer_SnapshotCollector',
+    @schedule_name = N'Every5Minutes';
+```
+
+### Analysis runner — daily overnight
+
+```
+Program:   C:\Python310\python.exe
+Arguments: C:\AI_SQL_Analyzer\detect_issues.py
+Frequency: Daily at 07:00 (or after peak load window)
+```
+
+### Snapshot cleanup — daily
+
+Snapshot data lives in Neon PostgreSQL. Schedule a periodic DELETE on each `public.snapshot_*` table via cron or Neon's scheduled queries to purge rows older than 30 days. The legacy `cleanup_snapshots.sql` (SQL Server T-SQL) is no longer applicable.
+
+---
+
+## 16. Notifications
+
+`notify.py` sends Slack and/or email alerts. **Notifications fire automatically** after
+each incident is stored — no manual wiring required. The call is in `_run_analysis_loop()`
+in `detect_issues.py`, immediately after `store_incident()` succeeds.
+
+**Notifications are sent only when:**
+- An incident is stored (not in `--demo` mode or `--no-ai` placeholder mode)
+- `incident_id` is not `None` (i.e. the DB write succeeded)
+- At least one channel is configured in `.env`
+
+**When no channels are configured (the default),** `send_notifications()` returns silently — no error, no output. Existing deployments with no notification config are completely unaffected.
+
+**To enable Slack:** set `SLACK_WEBHOOK_URL` in `.env`.
+
+**To enable email:** set `EMAIL_SMTP_HOST`, `EMAIL_FROM`, `EMAIL_TO`, and `EMAIL_PASSWORD` in `.env`.
+
+Notification failures (bad webhook URL, SMTP timeout, missing `requests` library) are caught and printed as a non-fatal warning — they never abort an analysis run.
+
+**Slack message format:** colour-coded by confidence (red ≥80%, orange ≥50%, blue <50%), showing issue type, job name, root cause, confidence %, duration change, and up to 3 evidence bullets.
+
+Configure in `.env`:
+```
+SLACK_WEBHOOK_URL=https://hooks.slack.com/services/YOUR/WEBHOOK/URL
+EMAIL_SMTP_HOST=smtp.gmail.com
+EMAIL_SMTP_PORT=587
+EMAIL_FROM=opsinsights@example.com
+EMAIL_TO=dba-team@example.com
+EMAIL_PASSWORD=your_app_password
+```
+
+---
+
+## 17. Security Model
+
+See `SECURITY.md` for the complete security reference. See `database/sqlserver/007_security_reference.sql` for the SQL Server DBA verification query — confirms `VIEW SERVER STATE` and `SQLAgentReaderRole`. All table-level permissions (incidents, snapshots, job history) are in Neon PostgreSQL, not SQL Server.
+
+### OWASP A02 — Secrets sourcing
+
+All secrets (passwords, API keys) are read exclusively from the process environment. `python-dotenv` loads `.env` into `os.environ` at startup; the values never appear as code literals. Three valid sourcing methods in priority order:
+
+1. **Shell environment** — `export ANTHROPIC_API_KEY=sk-ant-...` (highest priority, overrides `.env`)
+2. **`.env` file** — git-ignored, local deployments
+3. **Secrets manager** — inject variables before the process starts (Azure Key Vault, AWS Secrets Manager, HashiCorp Vault)
+
+`API_Key_Copy.txt` and `Pwd_saved.txt` must never exist in the project. Both are blocked in `.gitignore` by name and by pattern.
+
+### Authentication modes (DB_AUTH_MODE)
+
+Three modes are supported, configured via `.env`. The default (`sql`) requires no change to existing deployments.
+
+| Mode | Requires | When to use |
+|---|---|---|
+| `sql` | `DB_USER` + `DB_PASSWORD` | Default — standard SQL login |
+| `windows` | Nothing (domain account) | Domain-joined Windows servers — no password stored anywhere |
+| `azuread` | Depends on sub-mode | Azure-hosted workloads |
+
+For `azuread`, set `DB_AAD_MODE`:
+- `msi` — Managed Identity. No credentials at all. Ideal for Azure VM, App Service, AKS.
+- `password` — AAD username + password (`DB_USER` + `DB_PASSWORD` required)
+- `integrated` — Kerberos, domain-joined machines
+
+### DB_TRUST_CERT hardening
+
+`DB_TRUST_CERT` now defaults to `no` in `.env.example` and all documentation. The previous default of `yes` disabled certificate validation for all connections, making TLS traffic vulnerable to interception even though it was encrypted. Set `yes` only for local development with a self-signed certificate. A runtime warning is emitted if `DB_TRUST_CERT=yes` is set for a non-localhost server.
+
+### Service account permissions
+
+| Component | Credential | Database | Permissions |
+|---|---|---|---|
+| `detect_issues.py` (SQL Server evidence) | `opsinsights_svc` | Monitored SQL Server | `VIEW SERVER STATE` + `SQLAgentReaderRole` in msdb. **No table grants — never writes to SQL Server.** |
+| `collect_snapshots.py` (SQL Server evidence) | `opsinsights_svc` | Monitored SQL Server | Same — reads DMVs only, writes snapshots to Neon. |
+| `detect_issues.py` (PostgreSQL evidence) | `opsinsights_monitor` | Monitored PostgreSQL | `pg_monitor` role only. **No write permissions.** |
+| All tools (Neon writes) | `opsinsights_ro` / admin | Neon `opsinsights_kb` | Read/write on all `public.*` tables — incidents, alert_quality, snapshot_*, job_history, query_metrics, runbooks. |
+| `setup_knowledge_base.py` | `opsinsights_admin` | Neon `opsinsights_kb` | `ALL` on `public.runbooks` |
+
+`sa` is hard-blocked in `connections.py` — `_reject_sa()` fires at connection time regardless of `--skip-preflight`. This is defence-in-depth: the check fires even if the startup env validation was bypassed.
+
+### What is sanitised before every AI call
+
+| Field | Treatment |
+|---|---|
+| `login_name` | SHA256 hash → `user_a1b2c3d4` (consistent, deterministic, anonymous) |
+| `host_name` | Replaced with `host_[REDACTED]` |
+| `program_name` | Server identifiers masked with `[SERVER]` (regex: `[A-Z]{2,}\d{2,}`) |
+| `sql_text_prefix` (D8) | Truncated to 120 chars at SQL level — literals never fetched |
+| `query_1`, `query_2` (deadlock) | Truncated to 80 chars in Python |
+| Database names | Optionally hashed if `MASK_DB_NAMES=true` |
+
+Sanitisation is hardcoded `ON` (`SANITIZE_SENSITIVE_FIELDS = True` in `detect_issues.py`) and cannot be disabled via any environment variable.
+
+---
+
+## 18. Test Suite
+
+432 tests. Zero database connection required.
+
+```bash
+python run_tests.py
+```
+
+| Test file | Tests | What it verifies |
+|---|---|---|
+| `test_long_running.py` | 69 | Every scoring branch in `_score_session()` at exact boundary values — `>=WARNING_THRESHOLD_MS` not `>`, mutually exclusive tiers, all 11 score constants, maintenance penalty floor, severity label thresholds |
+| `test_detectors.py` | 65 | All 8 detector pattern functions — "should fire" AND "should NOT fire" cases with exact thresholds (`>80` not `>=80`, `>92`, `>95`) |
+| `test_suppression.py` | 40 | All 4 suppression rules in both directions — midnight-crossing windows, case-insensitive job names, cooldown exact boundary, threshold floor |
+| `test_detect_issues_helpers.py` | 27 | `extract_json_object()` (all 4 response shapes), `_validate_ai_response()` (confidence normalisation, type coercion), `register_issue()`, `validate_schema()` |
+| `test_sanitization.py` | 25 | SHA256 hash consistency, host redaction, program name masking, deadlock query truncation, server context column stripping |
+| `test_preflight.py` | 28 | Environment validation, migration detection, schema checks, Query Store state handling |
+| `test_quality_metrics.py` | 29 | Suppression rate (zero/partial/100%), mean confidence, precision with/without feedback, repeat offenders, detector activity, graceful empty-table degradation |
+| `test_correlation.py` | 15 | Union-find time grouping, blocking window scoping with UTC offset, historical pattern query types |
+| `test_retrieval.py` | 12 | pgvector similarity threshold, runbook type filtering, empty PostgreSQL handling |
+| `test_integration_demo.py` | 20 | Fixture loading, required key validation, D8 pre-scored rows, sanitised login format; API integration tests skip gracefully without `ANTHROPIC_API_KEY` |
+| `test_query_intelligence.py` | 47 | D9 Signals A/B/C/D (index pressure) — constants, threshold boundaries, Signal D alone fires, backward compat 3-arg calls |
+| `test_tempdb_pressure.py` | 25 | D10 session/version-store/pagelatch thresholds, Signal A+B separately, description format |
+| `test_io_saturation.py` | 30 | D11 read/write stall thresholds, PAGEIOLATCH waiter count, both signals independently |
+
+**End-to-end API integration test** (real API calls, ~$0.15–0.25):
+
+```powershell
+# PowerShell (Windows)
+$env:ANTHROPIC_API_KEY = "sk-ant-YOUR_KEY"
+python -m unittest tests.test_integration_demo -v
+```
+
+```bash
+# Linux / macOS
+ANTHROPIC_API_KEY=sk-ant-YOUR_KEY python -m unittest tests.test_integration_demo -v
+```
+
+---
+
+## 19. Troubleshooting
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `Missing required environment variable: DB_PASSWORD` | `.env` missing entry | Add `DB_PASSWORD=<value>` to `.env` |
+| `SQL Server connection failed (OperationalError)` | Wrong server/port/driver | Check `DB_SERVER=hostname,1433`; verify ODBC Driver 17 installed |
+| `public.incidents table not found` | Neon PG migrations not run | `python preflight_setup.py --apply` — runs PostgreSQL migrations, not SQL Server |
+| `public.incidents missing columns` | PostgreSQL migration not applied | `python preflight_setup.py --apply` — applies pending Neon migrations safely |
+| Historical mode returns no issues for a known problem date | `DB_UTC_OFFSET_HOURS` wrong | Set correct UTC offset for server timezone in `.env` |
+| CDC collector skips silently | Normal — CDC off | No action; collected only when `is_cdc_enabled = 1` on any database |
+| Detector 8 always empty in `--date` mode | By design — session state ephemeral | Use live mode for D8 |
+| `ops_audit.log` shows `APIConnectionError` | No network access to `api.anthropic.com` | Check firewall; system retries 3× with exponential backoff |
+| `AI_SQL_Analyzer` package not found (ImportError) | Running from wrong directory | Run from the project root directory |
+| `--quality-report` shows all N/A | `public.alert_quality` not populated | `python preflight_setup.py --apply` — creates Neon PostgreSQL tables |
+| Cross-database blocking shows "unknown" for blocker database | Blocker session is idle — no active request in dm_exec_requests | Normal behaviour |
+| Runbook retrieval skipped (Postgres not available) | PostgreSQL not running or wrong credentials | AI diagnoses still work — less targeted without runbooks |
+| `--no-ai` still seems to require `ANTHROPIC_API_KEY` | `_init_ai_client()` called before flag check | Confirm `NO_AI_MODE = args.no_ai` set before the analysis loop |
+
+---
+
+## 20. Package Module Reference
+
+| Module | Key functions |
+|---|---|
+| `detect_issues.py` | **Main entry point.** All functions are thin proxy wrappers delegating to the package. Orchestration: `_run_analysis_loop()`, `_run_demo_mode()`, `_run_date_range()`, `main()` |
+| `AI_SQL_Analyzer.config.settings` | `_require_env(name, purpose)` — startup secret validation using `os.environ`; `load_runtime_config()` — builds `RuntimeConfig` dataclass including `db_auth_mode`, `db_aad_mode` |
+| `AI_SQL_Analyzer.config.constants` | `ISSUE_TYPE_TO_RUNBOOK_TYPE` — 9-entry mapping dict |
+| `AI_SQL_Analyzer.data_sources.connections` | `connect_to_sql_server(db_password)` — supports `sql`/`windows`/`azuread` auth modes; `_reject_sa()` — hard-blocks sa at connection time; `connect_postgres(pg_password)` — SSL auto-enforced for remote hosts |
+| `AI_SQL_Analyzer.data_sources.sqlserver_live` | `get_blocking_and_lock_evidence(...)`, `get_deadlock_evidence(...)`, `get_memory_pressure_evidence(...)`, `get_cpu_pressure_evidence(...)`, `get_cdc_log_pressure_evidence(...)`, `get_cross_database_pressure(...)`, `get_long_running_execution_evidence(...)`, `get_query_context(job_name, ...)`, `is_sql_server(...)`, `is_sql_server_with_cdc_enabled(...)` |
+| `AI_SQL_Analyzer.data_sources.sqlserver_snapshots` | `get_blocking_evidence_historical(...)`, `get_deadlock_evidence_historical(...)`, `get_memory_pressure_evidence_historical(...)`, `get_cpu_pressure_evidence_historical(...)`, `get_cdc_log_pressure_evidence_historical(...)` |
+| `AI_SQL_Analyzer.detectors.jobs` | `find_slow_jobs(db_password)` — D1 (P50 baseline, 2× threshold, run_end_date); `find_trending_jobs(db_password)` — D3 (T-SQL linear regression) |
+| `AI_SQL_Analyzer.detectors.blocking` | `detect_refresh_contention_pattern(block_df)` — D2 |
+| `AI_SQL_Analyzer.detectors.deadlocks` | `detect_deadlock_pattern(deadlock_df)` — D4 |
+| `AI_SQL_Analyzer.detectors.resources` | `detect_memory_pressure_pattern(memory_df)` — D5; `detect_cpu_pressure_pattern(cpu_df)` — D6 |
+| `AI_SQL_Analyzer.detectors.cdc` | `detect_cdc_log_pressure_pattern(cdc_df)` — D7 |
+| `AI_SQL_Analyzer.detectors.long_running` | `detect_long_running_execution_pattern(lr_df)` — D8; `_score_session(row)` → (score, severity, reason_flags) |
+| `AI_SQL_Analyzer.persistence.storage` | **Group A.** `extract_json_object(text)` — pure JSON parser; `_validate_ai_response(result)` — schema enforcement, confidence normalisation; `_get_severity_score(issue)` — D8 severity extractor; `store_incident(...)` — INSERT public.incidents (Neon PG); `_record_alert_quality(...)` — INSERT public.alert_quality (Neon PG); `validate_schema(...)` — validates Neon PG schema |
+| `AI_SQL_Analyzer.knowledge_base.incident_memory` | **Group B.** `fetch_recent_incidents_for_job(job_name, ...)` — DB read, cross-incident memory; `summarize_job_memory(job_name, df, lookback_days)` — pure, formats history for prompt; `summarize_this_run(issues)` — pure, formats run context |
+| `AI_SQL_Analyzer.quality.suppression` | `should_suppress(issue, recent_incidents)` → (bool, reason_str) — 4 rules, pure function, no DB calls |
+| `AI_SQL_Analyzer.quality.metrics` | `compute_quality_report(conn, lookback_days)` → dict; `print_quality_report(conn, lookback_days)` |
+| `AI_SQL_Analyzer.quality.feedback` | `record_feedback(conn, incident_id, result, notes)` — operator labelling |
+| `AI_SQL_Analyzer.ai.client` | `_init_ai_client()` — validates key, creates Anthropic client (once); `call_claude_with_retries(...)` — delegates to LLMClient |
+| `AI_SQL_Analyzer.ai.llm_client` | `LLMClient` — provider-agnostic (anthropic/openai); `_ensure_backend()` — OWASP A02: keys sourced from `os.environ` only with 3-option error message; retry logic, exponential backoff, cost tracking |
+| `AI_SQL_Analyzer.ai.prompts` | `build_ai_context(...)` — assembles 9-section diagnostic prompt from all evidence inputs |
+| `AI_SQL_Analyzer.ai.sanitization` | `sanitize_block_df(df)`, `sanitize_resource_df(df, issue_type)`, `sanitize_server_context(df)` |
+| `AI_SQL_Analyzer.knowledge_base.embeddings` | `get_embedding_model()` — lazy-loads all-MiniLM-L6-v2 (384 dims, ~90MB on first run) |
+| `AI_SQL_Analyzer.knowledge_base.retrieval` | `retrieve_relevant_runbooks(issue_description, issue_type, top_k, min_similarity, ...)` — pgvector cosine |
+| `AI_SQL_Analyzer.knowledge_base.correlation` | `correlate_issues_by_time(issues, tolerance_minutes)` — union-find by time overlap; `find_historical_patterns(issue_type, job_name, event_start, ...)` — 3-query pattern search; `build_correlation_context(issue_idx, group, all_issues)` — concurrent issue summary; `get_blocking_for_window(event_start, event_end, live_snapshot, ...)` — time-bounded with UTC correction |
+| `AI_SQL_Analyzer.utils.validation` | `querymetrics_has_jobname_column(conn)` — schema guard for Query Store integration |
+| `AI_SQL_Analyzer.detectors.index_pressure` | `get_index_pressure_evidence_sqlserver()`, `get_index_pressure_evidence_postgresql()`, `detect_index_pressure_pattern()`, `build_index_pressure_description()` — D9 Signal D |
+| `AI_SQL_Analyzer.detectors.pg_maintenance` | `get_pg_table_bloat_evidence()`, `detect_table_bloat_pattern()`, `build_table_bloat_description()` — D12; `get_pg_vacuum_lag_evidence()`, `detect_vacuum_lag_pattern()`, `build_vacuum_lag_description()` — D13 |
+| `AI_SQL_Analyzer.data_sources.postgresql_live` | `get_pg_blocking_evidence()`, `get_pg_lock_chain_evidence()`, `get_pg_memory_evidence()`, `get_pg_cpu_evidence()` (+ cpu_from_statements P5), `get_pg_wal_replication_evidence()`, `get_pg_long_running_evidence()`, `get_pg_query_intelligence_evidence()` (Signals A-E), `get_pg_temp_usage_evidence()`, `get_pg_io_saturation_evidence()`, `get_pg_cross_database_pressure()` |
+| `AI_SQL_Analyzer.data_sources.repository` | `ensure_target_registered_from_ctx()`, `insert_snapshot_blocking()`, `insert_snapshot_memory()`, `insert_snapshot_cpu()`, `insert_snapshot_replication_lag()` |
+| `tests/fixtures/demo_incidents.py` | `get_demo_issues()` → list[dict]; `DEMO_INCIDENTS` — 7 synthetic incidents for `--demo` and integration tests |
+
+---
+
+---
+
+## 21. PostgreSQL Engine — Phase 2 & 3
+
+### Architecture
+
+Phase 2 added a complete second detection path for PostgreSQL targets.
+Both engines share the same suppression layer, AI pipeline, runbook retrieval,
+quality metrics, and incident storage. The detection evidence is collected
+separately because PostgreSQL system views are structurally different from SQL Server DMVs.
+
+```
+--engine postgresql  →  _run_postgresql_detection(ctx)
+                           │
+                           ├── D2  get_pg_blocking_evidence()        pg_stat_activity + pg_blocking_pids()
+                           ├── D4  get_pg_lock_chain_evidence()      mutual lock chain detection
+                           ├── D5  get_pg_memory_evidence()          pg_stat_bgwriter (maxwritten_clean)
+                           ├── D6  get_pg_cpu_evidence()             active sessions + autovacuum workers
+                           ├── D7  get_pg_wal_replication_evidence() pg_stat_replication + pg_replication_slots
+                           ├── D8  get_pg_long_running_evidence()    pg_stat_activity idle-in-transaction
+                           ├── D9  get_pg_query_intelligence_evidence()
+                           │       Signal A: seq_scan ratio (missing indexes)
+                           │       Signal C: pg_stat_statements cv_exec_time (plan instability)
+                           │       Signal D: index_pressure.py scored unused indexes
+                           │       Signal E: stale statistics (n_mod_since_analyze)
+                           ├── D10 get_pg_temp_usage_evidence()      pg_stat_database.temp_bytes
+                           ├── D11 get_pg_io_saturation_evidence()   pg_statio_user_tables cache miss
+                           ├── D12 get_pg_table_bloat_evidence()     n_dead_tup / n_live_tup bloat ratio
+                           └── D13 get_pg_vacuum_lag_evidence()      autovacuum lag + XID wraparound risk
+```
+
+### Two-Connection Model
+
+| Connection | Used for | Credentials |
+|---|---|---|
+| Monitored target | Read-only evidence collection (all 13 detectors) | `opsinsights_monitor` with `pg_monitor` role |
+| Neon repository | Write incidents, read runbooks, store snapshots | `opsinsights_ro` (read), `opsinsights_admin` (write) |
+
+The monitored target connection is **never** used for writes. The `pg_monitor` role
+grants `SELECT` on all monitoring system views without superuser.
+
+### Running against a PostgreSQL target
+
+```bash
+python detect_issues.py \
+  --engine       postgresql \
+  --host         <neon-or-pg-host> \
+  --port         5432 \
+  --database     <database_name> \
+  --user         opsinsights_monitor \
+  --password-env NEON_MONITOR_PASSWORD \
+  --label        "my-pg-target" \
+  --no-ai
+```
+
+### PostgreSQL Detectors — Phase 3 additions (D12 + D13)
+
+**D12 — pg_table_bloat** (`AI_SQL_Analyzer/detectors/pg_maintenance.py`)
+
+Fires when a large table has accumulated a high ratio of MVCC dead tuples.
+All four conditions must be true simultaneously (noise-suppressed):
+
+| Threshold | Value | Rationale |
+|---|---|---|
+| `MIN_TABLE_ROWS` | 50,000 | Smaller tables are trivial to vacuum |
+| `MIN_DEAD_PCT` | 20% | Below this, bloat has no measurable performance impact |
+| `MIN_TABLE_SIZE_MB` | 50MB | Smaller tables have negligible space savings |
+| `MIN_WRITE_ACTIVITY` | 10,000 | Low-write tables accumulate dead tuples slowly |
+
+**D13 — pg_vacuum_lag** (`AI_SQL_Analyzer/detectors/pg_maintenance.py`)
+
+Two independent sub-signals:
+
+- **Sub-signal A (LAG):** `n_mod_since_analyze > 10%` of live rows AND `hours_since_analyze > 48h`.
+  Pre-incident signal — stale statistics cause wrong planner estimates before plan instability appears.
+
+- **Sub-signal B (WRAPAROUND):** `age(relfrozenxid) > 500M XIDs` (WARNING) or `> 1.5B XIDs` (CRITICAL).
+  PostgreSQL must freeze transaction IDs to prevent the 2.1B XID limit. If a table reaches the limit,
+  PostgreSQL forces `VACUUM FREEZE` which blocks all writes on that table until complete.
+  This is the failure mode behind the Sentry, Mailchimp, and Figma production outages.
+
+### collect_snapshots.py — PostgreSQL support
+
+```bash
+python collect_snapshots.py \
+  --engine postgresql --host <host> --port 5432 \
+  --database <db> --user opsinsights_monitor --password-env NEON_MONITOR_PASSWORD
+```
+
+Snapshots collected: blocking, memory (bgwriter), CPU (active sessions), WAL replication lag,
+and table health (top 20 tables by dead tuple count — enables D12/D13 historical replay).
+
+### Preflight checks for PostgreSQL targets
+
+`preflight_setup.py` runs these additional checks when `--engine postgresql`:
+
+| Check | Failure type | What it validates |
+|---|---|---|
+| `PG_MONITORED:CONNECT` | Hard failure | Can connect to the monitored target |
+| `PG_MONITORED:PG_MONITOR` | Hard failure | `pg_monitor` role granted — all 4 monitoring views accessible |
+| `PG_MONITORED:PG_STAT_STATEMENTS` | Warning only | Extension installed for D9 Signals C/D |
+| `PG:RUNBOOKS_ORPHANS` | Warning only | All runbook types in table are mapped in detect_issues.py |
+
+---
+
+*432 tests · 13 SQL Server detectors · 13 PostgreSQL detectors · 22 runbooks · dual-engine · provider-agnostic AI · alert quality measured*  
+*Entry point: `python detect_issues.py --help`*  
+*Executive overview: `docs/AI_SQL_Analyzer_README.docx`*
