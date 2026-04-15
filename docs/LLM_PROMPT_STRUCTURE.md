@@ -298,19 +298,32 @@ have data.
 #### Detector 10 — tempdb Pressure
 
 ```
-TEMPDB PRESSURE:
+TEMPDB PRESSURE — evidence summary:
 
-SIGNAL A — SESSION TEMPDB USAGE (2 session(s) >= 500MB):
-  session=72  total_tempdb_mb=1,820  internal_obj_mb=1,600
-    login=user_a1b2c3d4  elapsed_ms=420,000  command=SELECT
-  version_store_mb=0
+  Signal A — Sort/hash spill: 2 session(s) using >=500MB
+    session=72  total_tempdb_mb=1,820  internal_obj_mb=1,600
+      login=user_a1b2c3d4  elapsed_ms=420,000  command=SELECT  db=OpsInsights
+    version_store_mb=0
 
-SIGNAL B — PAGELATCH CONTENTION ON TEMPDB ALLOCATION PAGES (4 waiter(s)):
-  session=91  wait_type=PAGELATCH_EX  wait_resource=2:1:1  wait_time=850ms
-  NOTE: wait_resource '2:*' = tempdb. Fix: add tempdb data files (one per CPU core, up to 8).
+  Signal B — Allocation contention: 4 session(s) on PAGELATCH_EX/UP (wait_resource '2:*')
+    session=91  wait=PAGELATCH_EX  wait_ms=850  resource=2:1:1
+    NOTE: wait_resource '2:*' = tempdb. Fix: add tempdb data files (one per CPU core, up to 8).
+
+  Signal C — File capacity: 1 data file(s) >=87.3% used
+    file='tempdev'  size_mb=8192  used_mb=7147  free_mb=1045  pct_used=87.3%
+    RISK: if autogrowth is disabled or disk is full, next allocation fails with
+    error 1101 or 1105 — ALL writes to tempdb will fail.
+    Check: EXEC tempdb..sp_spaceused; and disk free space immediately.
+
+  Signal D — Net accumulation: 1 session(s) holding >=100MB net
+    session=103  net_tempdb_mb=412  user_obj_alloc_mb=412  internal_obj_alloc_mb=0
+      status=sleeping  elapsed_sec=3614  db=OpsInsights
+    NOTE: net accumulation without active spill = session holding space it allocated
+    but has not released. Common causes: open cursor, global temp table (#table not
+    dropped), ETL that creates staging tables and abandons them mid-process.
 ```
 
-`td_combined.attrs` carries `session_count`, `pagelatch_count`, `version_store_mb`.
+`td_combined.attrs` carries `session_count`, `pagelatch_count`, `version_store_mb`, `file_space_count`, `net_growth_count`, `file_pct_max`.
 
 #### Detector 11 — Storage I/O Saturation
 

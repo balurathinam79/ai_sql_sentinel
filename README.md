@@ -402,6 +402,11 @@ DETECTOR PHASE (11 detectors run sequentially)
   │   ├─ Signal B: sys.dm_exec_requests WHERE wait_type IN ('PAGELATCH_EX','PAGELATCH_UP')
   │   │            AND wait_resource LIKE '2:%' (tempdb allocation pages)
   │   │            >= PAGELATCH_WAITER_THRESHOLD (3) concurrent waiters
+  │   ├─ Signal C: sys.dm_db_file_space_usage JOIN tempdb.sys.database_files
+  │   │            any data file >= TEMPDB_FILE_PCT_CRITICAL (85%) used
+  │   │            (error 1101/1105 risk if autogrowth disabled or disk full)
+  │   ├─ Signal D: sys.dm_db_session_space_usage NET (alloc − dealloc) >= 100MB
+  │   │            session accumulating space — open cursor / undropped temp table
   │   └─ register_issue(issues, "tempdb_pressure", resource_df=td_combined)
   │
   └─ DETECTOR 11 — get_io_saturation_evidence()          [detectors/io_saturation.py]
@@ -471,7 +476,7 @@ STORAGE PHASE
 | 7 | CDC Log Pressure | Stuck CDC scan or log write latency > 5ms | `sys.dm_cdc_log_scan_sessions` + `sys.dm_io_virtual_file_stats` | `CDC_LOG_SCAN` |
 | 8 | Long-Running Execution | Active session ≥ 30 min with severity score ≥ 3 | `sys.dm_exec_requests` + `sys.dm_exec_sessions` | `LONG_RUNNING_EXECUTION` |
 | 9 | Query Intelligence | High-impact missing index (impact score ≥ 100k, correct formula), OR plan instability (≥3 plans, ≥10× variance), OR high-read queries (>50k avg reads/exec) | `sys.dm_db_missing_index_*` + `sys.dm_exec_query_stats` + `sys.query_store_*` | `QUERY_INTELLIGENCE` |
-| 10 | tempdb Pressure | Session tempdb usage ≥ 500MB, OR version store ≥ 10GB, OR ≥ 3 PAGELATCH_EX/UP waiters on tempdb alloc pages | `sys.dm_db_session_space_usage` + `sys.dm_tran_version_store_space_usage` + `sys.dm_exec_requests` | `TEMPDB_PRESSURE` |
+| 10 | tempdb Pressure | Session ≥ 500MB spill (Signal A), OR version store ≥ 10GB (Signal A), OR ≥ 3 PAGELATCH waiters on alloc pages (Signal B), OR any data file ≥ 85% used (Signal C), OR session holding ≥ 100MB net (Signal D) | `sys.dm_db_session_space_usage` + `sys.dm_tran_version_store_space_usage` + `sys.dm_exec_requests` + `sys.dm_db_file_space_usage` + `tempdb.sys.database_files` | `TEMPDB_PRESSURE` |
 | 11 | Storage I/O Saturation | Data file read or write stall > 20ms avg per IO, OR ≥ 5 PAGEIOLATCH_EX/SH waiters on user database data pages | `sys.dm_io_virtual_file_stats` + `sys.dm_exec_requests` | `IO_SATURATION` |
 | 12 | Table Bloat (PostgreSQL) | dead_pct ≥ 20% AND table ≥ 50k rows AND ≥ 50MB AND ≥ 10k writes — MVCC dead tuple accumulation | `pg_stat_user_tables.n_dead_tup` | `TABLE_BLOAT` |
 | 13 | Vacuum Lag + XID Wraparound (PostgreSQL) | Sub-A: n_mod_since_analyze > 10% AND hours_since_analyze > 48h. Sub-B: age(relfrozenxid) > 500M XIDs (CRITICAL: > 1.5B) | `pg_stat_user_tables` + `pg_class.relfrozenxid` | `VACUUM_LAG` |
@@ -513,7 +518,7 @@ Detector 9 answers a different question from the other eight: not "what is faili
 
 If Query Store is not enabled, Signal B returns empty — D9 still fires on Signal A or C alone.
 
-### Detector 10 — tempdb Pressure: two signals
+### Detector 10 — tempdb Pressure: four signals
 
 Detector 10 fires when tempdb is under pressure — a server-wide stall where every query slows simultaneously, CPU is moderate, and no blocking exists. None of D1–D9 catches this.
 
@@ -524,6 +529,14 @@ Detector 10 fires when tempdb is under pressure — a server-wide stall where ev
 **Signal B** — PAGELATCH contention on tempdb allocation pages:
 - ≥ 3 sessions simultaneously waiting on PAGELATCH_EX/UP with `wait_resource LIKE '2:%'`
 - Structural configuration problem: too few tempdb files for the CPU core count. Fix: add tempdb data files (one per core, up to 8).
+
+**Signal C** — tempdb file capacity approaching maximum:
+- Any tempdb data file ≥ 85% of its configured maximum size (`sys.dm_db_file_space_usage`)
+- If autogrowth is disabled or the disk is full, the next allocation fails with error 1101/1105 — stopping ALL writes to tempdb. Fires before the critical event to allow time to act.
+
+**Signal D** — session net accumulation (unexplained growth):
+- Any session holding ≥ 100MB net tempdb space (alloc − dealloc) without an active spill
+- Common causes: open cursor never closed, global temp table (`##name`) not dropped, ETL process creating staging tables mid-process and stalling. Lower threshold (100MB) than Signal A (500MB) to catch gradual accumulation.
 
 **What it does not duplicate:** D5 (RESOURCE_SEMAPHORE — waiting to start) vs D10 (spill during execution). D10 is live-only — tempdb state is ephemeral.
 
@@ -863,7 +876,7 @@ Embeds each runbook using `all-MiniLM-L6-v2` (384 dimensions, ~90MB download on 
 | `cpu_pressure` | CPU Saturation — Server-Wide Throughput Degradation |
 | `cdc_log_pressure` | CDC Log Scan Lag — WRITELOG Pressure and Log I/O Saturation |
 | `long_running_execution` | Long-Running Execution — High-Risk Active Session Triage |
-| `tempdb_pressure` | tempdb Pressure — Sort/Hash Spills and PAGELATCH Contention |
+| `tempdb_pressure` | tempdb Pressure — Spills, Version Store, Allocation Contention, File Capacity, and Growth |
 | `io_performance` | Storage I/O Saturation — Data File Stall and PAGEIOLATCH Pressure |
 | **PostgreSQL runbooks** | |
 | `wal_replication` | WAL Replication Lag — Replica Behind and Inactive Slot Risk |
@@ -1220,7 +1233,7 @@ python run_tests.py
 | `test_retrieval.py` | 12 | pgvector similarity threshold, runbook type filtering, empty PostgreSQL handling |
 | `test_integration_demo.py` | 20 | Fixture loading, required key validation, D8 pre-scored rows, sanitised login format; API integration tests skip gracefully without `ANTHROPIC_API_KEY` |
 | `test_query_intelligence.py` | 47 | D9 Signals A/B/C/D (index pressure) — constants, threshold boundaries, Signal D alone fires, backward compat 3-arg calls |
-| `test_tempdb_pressure.py` | 25 | D10 session/version-store/pagelatch thresholds, Signal A+B separately, description format |
+| `test_tempdb_pressure.py` | 46 | D10 all four signals (A/B/C/D) — constants, threshold boundaries, Signal C file capacity, Signal D net growth, all-four-signals pattern, description format |
 | `test_io_saturation.py` | 30 | D11 read/write stall thresholds, PAGEIOLATCH waiter count, both signals independently |
 
 **End-to-end API integration test** (real API calls, ~$0.15–0.25):

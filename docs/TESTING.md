@@ -3,7 +3,7 @@
 ## Overview
 
 The test suite validates all pure-logic components of AI SQL Analyzer without
-requiring a live SQL Server, PostgreSQL, or Anthropic API key. All 432 tests
+requiring a live SQL Server, PostgreSQL, or Anthropic API key. All 453 tests
 run using Python's built-in `unittest` library — no external test framework
 needs to be installed.
 
@@ -26,7 +26,7 @@ tests/
   test_retrieval.py            ← 12 tests: runbook retrieval, similarity threshold
   test_integration_demo.py     ← 13 tests: end-to-end AI pipeline (skips without key)
   test_query_intelligence.py    ← D9: Signals A/B/C threshold bugs, Signal D (index pressure), Signal E (stale stats) — 47 tests
-  test_tempdb_pressure.py       ← D10: session-usage + version-store + page-latch signals, threshold boundaries — 25 tests
+  test_tempdb_pressure.py       ← D10: all four signals (A/B/C/D) — spill, pagelatch, file capacity, net growth — 46 tests
   test_io_saturation.py         ← D11: file-stall + PAGEIOLATCH signals, exact threshold boundaries — 30 tests
   (pg_maintenance tests pending — D12/D13 test file not yet created)
   fixtures/
@@ -46,7 +46,7 @@ goes in the project root.
 ```bash
 # From the project root directory
 python run_tests.py
-# Expected: 432 tests, 0 failures
+# Expected: 453 tests, 0 failures
 ```
 
 ### Run a specific test file
@@ -221,15 +221,17 @@ All three Detector 9 signals with threshold boundary tests. Updated for v3.3.1 b
 
 ### `test_tempdb_pressure.py` — D10 tests
 
-All two signals with exact threshold boundary tests.
+All four signals with exact threshold boundary tests. Two new test classes (`TestSignalC`, `TestSignalD`) and two new fixture functions (`_file_space_df`, `_net_growth_df`) added in v3.8.0.
 
 | Class | Scenarios |
 |---|---|
-| `TestConstants` | All three threshold constants exist with correct values and types |
+| `TestConstants` | All five threshold constants exist with correct values and types (`SESSION_TEMPDB_MB_THRESHOLD`, `VERSION_STORE_MB_CRITICAL`, `PAGELATCH_WAITER_THRESHOLD`, `TEMPDB_FILE_PCT_CRITICAL`, `NET_GROWTH_MB_THRESHOLD`) |
 | `TestSignalA` | Session above threshold triggers; version store at/below critical; None input safe |
 | `TestSignalB` | Exactly PAGELATCH_WAITER_THRESHOLD triggers; one below does not; None input safe |
-| `TestDetectPattern` | Both empty → False; Signal A alone → True; Signal B alone → True; both → True |
-| `TestBuildDescription` | Session count, version store, and pagelatch each appear correctly; pipe-separated; None safe |
+| `TestSignalC` | File at 85% triggers; file above 85% triggers; empty df (below threshold) does not fire; None safe; multiple files triggers |
+| `TestSignalD` | Net growth at 100MB triggers; above threshold triggers; empty df does not fire; None safe; multiple sessions triggers |
+| `TestDetectPattern` | All empty → False; Signal A alone → True; Signal B alone → True; Signal C alone → True; Signal D alone → True; all four → True; all empty including new args → False |
+| `TestBuildDescription` | Session count, version store, pagelatch, file capacity (with 1101 mention), net accumulation each appear correctly; all four signals pipe-separated (3 pipes); None safe with new args |
 
 ### `test_io_saturation.py` — D11 tests
 

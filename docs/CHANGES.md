@@ -1,3 +1,54 @@
+## v3.8.0 — Detector 10: Signal C (File Capacity) and Signal D (Net Growth)
+
+---
+
+### What changed
+
+Detector 10 (tempdb Pressure) extended from two signals to four. No existing signals changed — Signal A and Signal B thresholds, queries, and behaviour are identical to v3.7.0. The two new signals close gaps that caused tempdb-full incidents and unexplained growth to go undetected.
+
+### Signal C — tempdb file capacity approaching maximum
+
+**Problem it solves:** If any tempdb data file reaches its configured maximum size and autogrowth is disabled (or the disk is full), the next allocation fails with error 1101 or 1105 — stopping ALL writes to tempdb and crashing every active query on the instance. The previous detector had no capacity check — it only detected active pressure (spills, contention), not imminent exhaustion.
+
+**How it works:**
+- Reads `sys.dm_db_file_space_usage` joined to `tempdb.sys.database_files` for file names
+- Fires when any data file reaches `TEMPDB_FILE_PCT_CRITICAL = 85%` of its configured maximum
+- `sys.dm_db_file_space_usage` is tempdb-specific and available from any database context without a `USE tempdb` context switch — more reliable than `FILEPROPERTY()`
+- No new permissions required — covered by existing `VIEW SERVER STATE`
+
+**AI prompt:** Structured evidence section added showing file name, size_mb, used_mb, free_mb, pct_used with escalation note about error 1101/1105 risk.
+
+### Signal D — session net accumulation (unexplained growth)
+
+**Problem it solves:** A session can silently accumulate tempdb space — through an open cursor, an undropped global temp table (`##name`), or an ETL process that creates staging tables and stalls mid-process — without crossing the 500MB spill threshold of Signal A. The database fills gradually with no alert firing.
+
+**How it works:**
+- Uses the NET formula: `(alloc_pages - dealloc_pages) * 8 / 1024` — measures space the session is currently holding, not peak historical allocation
+- Threshold `NET_GROWTH_MB_THRESHOLD = 100MB` — lower than Signal A (500MB) to catch gradual accumulation
+- Returns session_id, net_tempdb_mb, session_status, elapsed_sec, program_name so the AI can identify whether the session is idle, sleeping, or active
+- No new permissions required — same `sys.dm_db_session_space_usage` already read by Signal A
+
+**AI prompt:** Structured evidence section added distinguishing net accumulation from active spill with specific guidance on open cursor and undropped temp table root causes.
+
+### New thresholds
+
+| Constant | Value | Signal |
+|---|---|---|
+| `TEMPDB_FILE_PCT_CRITICAL` | 85 | C — fires when any data file ≥ 85% used |
+| `NET_GROWTH_MB_THRESHOLD` | 100 | D — fires when session holds ≥ 100MB net |
+
+### Files changed in v3.8.0
+
+| File | Change | Reason |
+|---|---|---|
+| `AI_SQL_Analyzer/detectors/tempdb_pressure.py` | REPLACE | Signal C + D queries, thresholds, detect/describe functions — all four signals |
+| `AI_SQL_Analyzer/ai/prompts.py` | REPLACE | `tempdb_pressure` resource evidence section + diagnostic rules added to `_build_resource_section_sqlserver()` and `_sqlserver_diagnostic_rules()` |
+| `detect_issues.py` | REPLACE | D10 call site reads `file_space` and `net_growth` keys; proxy functions updated for 4-arg signatures; `file_pct_max`, `file_space_count`, `net_growth_count` added to `td_combined.attrs` |
+| `setup_knowledge_base.py` | REPLACE | tempdb runbook extended: Scenario 4 added (4A file capacity, 4B unexplained growth); Signal C and D added to signal fingerprint; escalation notes updated |
+| `tests/test_tempdb_pressure.py` | REPLACE | `TestSignalC` and `TestSignalD` added (21 new tests); `_file_space_df` and `_net_growth_df` fixtures; `TEMPDB_FILE_PCT_CRITICAL` and `NET_GROWTH_MB_THRESHOLD` imported and checked |
+
+---
+
 ## v3.7.0 — Repository Migration: All Storage Moved to Neon PostgreSQL
 
 ---

@@ -18,7 +18,7 @@ or any other CLI flag.
 
 | Permission | Scope | Required by | Why |
 |---|---|---|---|
-| `VIEW SERVER STATE` | Server-level | All DMV detectors (D1–D11) | Reads `sys.dm_exec_requests`, `sys.dm_exec_sessions`, `sys.dm_os_ring_buffers`, `sys.dm_cdc_log_scan_sessions`, `sys.dm_io_virtual_file_stats`, `sys.dm_db_missing_index_*`, `sys.dm_exec_query_stats`, `sys.query_store_*` (D9), `sys.dm_db_session_space_usage`, `sys.dm_tran_version_store_space_usage` (D10), `sys.master_files` (D11) |
+| `VIEW SERVER STATE` | Server-level | All DMV detectors (D1–D11) | Reads `sys.dm_exec_requests`, `sys.dm_exec_sessions`, `sys.dm_os_ring_buffers`, `sys.dm_cdc_log_scan_sessions`, `sys.dm_io_virtual_file_stats`, `sys.dm_db_missing_index_*`, `sys.dm_exec_query_stats`, `sys.query_store_*` (D9), `sys.dm_db_session_space_usage`, `sys.dm_tran_version_store_space_usage`, `sys.dm_db_file_space_usage` (D10), `sys.master_files` (D11) |
 | `SQLAgentReaderRole` | msdb database | `ingest.py` (via `collect_snapshots.py`) | Reads SQL Agent job history — ingested into `public.job_history` on Neon PostgreSQL |
 
 > **That is the complete list.** `opsinsights_svc` requires **no table grants** on SQL Server. All storage — incidents, snapshots, alert quality, job history, query metrics — now lives in Neon PostgreSQL (`opsinsights_kb`). The tool **never writes to SQL Server**.
