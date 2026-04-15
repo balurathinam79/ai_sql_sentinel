@@ -452,21 +452,27 @@ def build_query_intelligence_description(
 # ── Detector 10 proxies ───────────────────────────────────────────────────────
 
 def get_tempdb_pressure_evidence() -> dict:
-    """Proxy: collect tempdb session-usage and page-latch evidence."""
+    """Proxy: collect tempdb evidence — signals A, B, C, D."""
     from AI_SQL_Analyzer.detectors.tempdb_pressure import get_tempdb_pressure_evidence as _impl
     return _impl(_DB_PASSWORD)
 
 
-def detect_tempdb_pressure_pattern(session_usage_df, pagelatch_df) -> bool:
-    """Proxy: True if any D10 signal crosses its threshold."""
+def detect_tempdb_pressure_pattern(
+    session_usage_df, pagelatch_df,
+    file_space_df=None, net_growth_df=None,
+) -> bool:
+    """Proxy: True if any D10 signal (A/B/C/D) crosses its threshold."""
     from AI_SQL_Analyzer.detectors.tempdb_pressure import detect_tempdb_pressure_pattern as _impl
-    return _impl(session_usage_df, pagelatch_df)
+    return _impl(session_usage_df, pagelatch_df, file_space_df, net_growth_df)
 
 
-def build_tempdb_pressure_description(session_usage_df, pagelatch_df) -> str:
+def build_tempdb_pressure_description(
+    session_usage_df, pagelatch_df,
+    file_space_df=None, net_growth_df=None,
+) -> str:
     """Proxy: build description string for register_issue()."""
     from AI_SQL_Analyzer.detectors.tempdb_pressure import build_tempdb_pressure_description as _impl
-    return _impl(session_usage_df, pagelatch_df)
+    return _impl(session_usage_df, pagelatch_df, file_space_df, net_growth_df)
 
 
 # ── Detector 11 proxies ───────────────────────────────────────────────────────
@@ -489,29 +495,35 @@ def build_io_saturation_description(file_stats_df, pageiolatch_df) -> str:
     return _impl(file_stats_df, pageiolatch_df)
 
 
-# ── Detector 10 proxies ───────────────────────────────────────────────────────
+# ── Detector 10 proxies (second block — kept for call-site compatibility) ──────
 
-def get_tempdb_pressure_evidence() -> dict:
-    """Proxy: collect tempdb session-usage and page-latch evidence."""
+def get_tempdb_pressure_evidence() -> dict:  # noqa: F811
+    """Proxy: collect tempdb evidence — signals A, B, C, D."""
     from AI_SQL_Analyzer.detectors.tempdb_pressure import get_tempdb_pressure_evidence as _impl
     return _impl(_DB_PASSWORD)
 
 
-def detect_tempdb_pressure_pattern(session_usage_df, pagelatch_df) -> bool:
-    """Proxy: True if any D10 signal crosses its threshold."""
+def detect_tempdb_pressure_pattern(  # noqa: F811
+    session_usage_df, pagelatch_df,
+    file_space_df=None, net_growth_df=None,
+) -> bool:
+    """Proxy: True if any D10 signal (A/B/C/D) crosses its threshold."""
     from AI_SQL_Analyzer.detectors.tempdb_pressure import detect_tempdb_pressure_pattern as _impl
-    return _impl(session_usage_df, pagelatch_df)
+    return _impl(session_usage_df, pagelatch_df, file_space_df, net_growth_df)
 
 
-def build_tempdb_pressure_description(session_usage_df, pagelatch_df) -> str:
+def build_tempdb_pressure_description(  # noqa: F811
+    session_usage_df, pagelatch_df,
+    file_space_df=None, net_growth_df=None,
+) -> str:
     """Proxy: build description string for register_issue()."""
     from AI_SQL_Analyzer.detectors.tempdb_pressure import build_tempdb_pressure_description as _impl
-    return _impl(session_usage_df, pagelatch_df)
+    return _impl(session_usage_df, pagelatch_df, file_space_df, net_growth_df)
 
 
 # ── Detector 11 proxies ───────────────────────────────────────────────────────
 
-def get_io_saturation_evidence() -> dict:
+def get_io_saturation_evidence() -> dict:  # noqa: F811
     """Proxy: collect data-file stall and PAGEIOLATCH evidence."""
     from AI_SQL_Analyzer.detectors.io_saturation import get_io_saturation_evidence as _impl
     return _impl(_DB_PASSWORD)
@@ -1414,18 +1426,23 @@ def _run_date_range(date_range_str: str, no_ai: bool = False) -> int:
                 event_end=TARGET_DATE,
             )
         # ── Detector 10: tempdb pressure — live-only ────────────────────────────
-        td_evidence = get_tempdb_pressure_evidence()
-        td_sessions = td_evidence.get("session_usage", pd.DataFrame())
-        td_latches  = td_evidence.get("page_latches",  pd.DataFrame())
-        if detect_tempdb_pressure_pattern(td_sessions, td_latches):
-            td_desc = build_tempdb_pressure_description(td_sessions, td_latches)
+        td_evidence   = get_tempdb_pressure_evidence()
+        td_sessions   = td_evidence.get("session_usage", pd.DataFrame())
+        td_latches    = td_evidence.get("page_latches",  pd.DataFrame())
+        td_file_space = td_evidence.get("file_space",    pd.DataFrame())
+        td_net_growth = td_evidence.get("net_growth",    pd.DataFrame())
+        if detect_tempdb_pressure_pattern(td_sessions, td_latches, td_file_space, td_net_growth):
+            td_desc = build_tempdb_pressure_description(td_sessions, td_latches, td_file_space, td_net_growth)
             td_combined = pd.concat(
-                [df for df in [td_sessions, td_latches] if len(df) > 0],
+                [df for df in [td_sessions, td_latches, td_file_space, td_net_growth] if len(df) > 0],
                 ignore_index=True,
             )
-            td_combined.attrs["version_store_mb"] = td_sessions.attrs.get("version_store_mb", 0) if len(td_sessions) > 0 else 0
-            td_combined.attrs["session_count"]    = len(td_sessions)
-            td_combined.attrs["pagelatch_count"]  = len(td_latches)
+            td_combined.attrs["version_store_mb"]   = td_sessions.attrs.get("version_store_mb", 0) if len(td_sessions) > 0 else 0
+            td_combined.attrs["session_count"]       = len(td_sessions)
+            td_combined.attrs["pagelatch_count"]     = len(td_latches)
+            td_combined.attrs["file_space_count"]    = len(td_file_space)
+            td_combined.attrs["net_growth_count"]    = len(td_net_growth)
+            td_combined.attrs["file_pct_max"]        = float(td_file_space.iloc[0].get("pct_used", 0)) if len(td_file_space) > 0 else 0.0
             register_issue(
                 issues=issues,
                 issue_type="tempdb_pressure",

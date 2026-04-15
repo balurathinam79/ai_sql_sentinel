@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # AI SQL Analyzer
 ### Autonomous Performance Intelligence for SQL Server
 
@@ -1402,3 +1403,6 @@ and table health (top 20 tables by dead tuple count — enables D12/D13 historic
 *432 tests · 13 SQL Server detectors · 13 PostgreSQL detectors · 22 runbooks · dual-engine · provider-agnostic AI · alert quality measured*  
 *Entry point: `python detect_issues.py --help`*  
 *Executive overview: `docs/AI_SQL_Analyzer_README.docx`*
+=======
+# balur
+>>>>>>> 50113d82536db9e0d02b243d35e51e4692ab8c09
