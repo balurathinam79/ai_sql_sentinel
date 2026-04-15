@@ -608,7 +608,7 @@ Escalation:
 
         # ── tempdb_pressure ───────────────────────────────────────────────────
         {
-            "title": "tempdb Pressure — Spills, Version Store Exhaustion, and Allocation Contention",
+            "title": "tempdb Pressure — Spills, Version Store, Allocation Contention, File Capacity, and Growth",
             "issue_type": "tempdb_pressure",
             "content": """
 Signal fingerprint:
@@ -617,9 +617,13 @@ Signal fingerprint:
   AND/OR version_store_mb >= 10,000 (version store approaching exhaustion)
 - Signal B: wait_type IN ('PAGELATCH_EX','PAGELATCH_UP') AND wait_resource LIKE '2:%'
   with >= 3 concurrent waiters (tempdb allocation page contention)
+- Signal C: any tempdb data file >= 85% of its configured maximum size
+  (file capacity approaching limit — error 1101/1105 risk)
+- Signal D: session holding >= 100MB net tempdb space without active spill
+  (unexplained growth — open cursor, abandoned temp table, or ETL leak)
 - Presentation: every query slows simultaneously, CPU is moderate, no blocking chain
 
-THREE DISTINCT SCENARIOS:
+FOUR DISTINCT SCENARIOS:
 
 SCENARIO 1 — Sort/Hash Spill (Signal A: session_tempdb_mb >= 500):
 A sort, hash-join, or aggregation operator spills to tempdb because its memory
@@ -638,10 +642,46 @@ Many sessions simultaneously creating temp objects serialise through PFS/GAM pag
 IMPORTANT: PAGELATCH (no 'IO') = allocation contention. Different from PAGEIOLATCH.
 Fix: Add tempdb data files — one per CPU core, up to 8, all equal size.
 
+SCENARIO 4 — File Capacity and Unexplained Growth:
+
+Sub-scenario 4A — File capacity (Signal C: pct_used >= 85):
+Any tempdb data file within 15% of its configured maximum. If autogrowth is
+disabled or the disk is full, the next allocation fails with error 1101/1105.
+This stops ALL writes to tempdb which stops ALL queries on the instance.
+Immediate investigation steps:
+  1. Check current file sizes: SELECT * FROM sys.dm_db_file_space_usage;
+  2. Check autogrowth settings:
+     SELECT name, physical_name, size*8/1024 AS size_mb,
+            max_size*8/1024 AS max_mb, growth, is_percent_growth
+     FROM tempdb.sys.database_files;
+  3. Expand the file immediately if needed:
+     ALTER DATABASE tempdb MODIFY FILE (NAME='tempdev', SIZE=<new_size>MB);
+  4. Check disk free space on the tempdb drive.
+
+Sub-scenario 4B — Unexplained growth (Signal D: net_tempdb_mb >= 100):
+A session is accumulating tempdb space without an active spill. The session
+allocated temp objects and has not released them. Common causes:
+  - Open cursor never closed by the application
+  - Global temp table (##name) created and not dropped
+  - ETL process that creates staging temp tables mid-process and then stalls
+  - Long-running stored procedure that allocates temp tables across batches
+Investigation steps:
+  1. Identify the accumulating session from the evidence session_id.
+  2. Check what it is doing: DBCC INPUTBUFFER(session_id)
+  3. Check session state:
+     SELECT session_id, status, login_name, program_name,
+            open_transaction_count, total_elapsed_time/1000 AS elapsed_sec
+     FROM sys.dm_exec_sessions WHERE session_id = <id>;
+  4. If idle-in-transaction or idle with open temp objects:
+     KILL session_id  (requires DBA approval — rolls back any open transaction)
+  5. After termination, verify tempdb space recovers:
+     SELECT * FROM sys.dm_db_file_space_usage;
+
 Escalation:
-- tempdb data files full (free_mb = 0): immediate escalation.
+- Signal C fires (pct_used >= 85%): immediate escalation — disk fill imminent.
 - version_store_mb growing unbounded: escalate to DBA lead.
 - PAGELATCH not resolved after adding files: application-level changes required.
+- Signal D session cannot be terminated (application dependency): escalate to app team.
 """
         },
 

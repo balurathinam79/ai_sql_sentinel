@@ -86,6 +86,24 @@ def _sqlserver_diagnostic_rules() -> str:
         "  WRITELOG waits on all sessions are a symptom, not the root cause.\n"
         "  Check sp_cdc_scan @maxtrans/@maxscans tuning and log disk I/O throughput.\n"
         "  A scan_status of STUCK_ACTIVE with command_count=0 is the primary signal.\n"
+        "- If issue_type = tempdb_pressure → tempdb is the shared resource under strain.\n"
+        "  Signal A (spill): sort/hash exceeded memory grant. Fix: UPDATE STATISTICS;\n"
+        "    CREATE INDEX; or OPTION(OPTIMIZE FOR UNKNOWN) to avoid bad estimates.\n"
+        "  Signal A (version store >= 10,000MB): long snapshot transaction blocking cleanup.\n"
+        "    Find and kill it: SELECT session_id, elapsed_time_seconds\n"
+        "    FROM sys.dm_tran_active_snapshot_database_transactions\n"
+        "    ORDER BY elapsed_time_seconds DESC;\n"
+        "  Signal B (PAGELATCH on '2:*'): allocation page contention.\n"
+        "    Fix: add tempdb data files — one per CPU core up to 8, all equal size.\n"
+        "    IMPORTANT: PAGELATCH (no IO) ≠ PAGEIOLATCH. Different fix entirely.\n"
+        "  Signal C (file capacity >= 85%): tempdb data file near maximum configured size.\n"
+        "    URGENT: check autogrowth settings and available disk space immediately.\n"
+        "    ALTER DATABASE tempdb MODIFY FILE (NAME='tempdev', SIZE=<new_size>MB);\n"
+        "    Error 1101/1105 will fire if the next allocation cannot be satisfied.\n"
+        "  Signal D (net accumulation): session holding tempdb space without active spill.\n"
+        "    Likely cause: open cursor, undropped temp table, or abandoned ETL process.\n"
+        "    Identify via session_id in evidence and check: DBCC INPUTBUFFER(session_id).\n"
+        "    Terminate if confirmed idle: KILL session_id (with DBA approval).\n"
         "- Do NOT suggest actions not supported by observed signals.\n"
         "- Recommended actions must be concrete, executable SQL Server DBA steps.\n"
         "- If SERVER CONTEXT section is present: check if another database has\n"
@@ -343,6 +361,94 @@ def _build_resource_section_sqlserver(
             "writing to this instance. Fix path: check CDC latency, "
             "sp_cdc_scan @maxtrans/@maxscans tuning, or log disk throughput.\n"
         )
+
+    elif issue_type == "tempdb_pressure":
+        vs_mb          = resource_df.attrs.get("version_store_mb", 0)
+        session_count  = resource_df.attrs.get("session_count", 0)
+        pagelatch_count= resource_df.attrs.get("pagelatch_count", 0)
+        file_pct_max   = resource_df.attrs.get("file_pct_max", 0.0)
+        file_count     = resource_df.attrs.get("file_space_count", 0)
+        net_count      = resource_df.attrs.get("net_growth_count", 0)
+
+        ctx += "\nTEMPDB PRESSURE — evidence summary:\n"
+
+        # Signal A — spill sessions
+        spill_rows = resource_df[resource_df.get("total_tempdb_mb", pd.Series(dtype=float)).notna()] \
+            if "total_tempdb_mb" in resource_df.columns else pd.DataFrame()
+        if session_count > 0:
+            ctx += f"  Signal A — Sort/hash spill: {session_count} session(s) using >=500MB\n"
+            for _, r in resource_df[resource_df.get("total_tempdb_mb", pd.Series(dtype=float)).fillna(0) > 0].head(3).iterrows() \
+                    if "total_tempdb_mb" in resource_df.columns else []:
+                ctx += (
+                    f"    session={r.get('session_id')}  "
+                    f"total_tempdb_mb={r.get('total_tempdb_mb')}  "
+                    f"internal_obj_mb={r.get('internal_obj_mb')}  "
+                    f"user_obj_mb={r.get('user_obj_mb')}  "
+                    f"wait={r.get('wait_type')}  elapsed_ms={r.get('elapsed_ms')}  "
+                    f"db={r.get('database_name')}\n"
+                )
+
+        if vs_mb >= 10_000:
+            ctx += (
+                f"  Signal A — Version store: {vs_mb:,}MB "
+                f"(threshold 10,000MB) — snapshot isolation cleanup blocked.\n"
+                f"    Find long-running snapshot transaction:\n"
+                f"    SELECT session_id, elapsed_time_seconds, transaction_begin_time\n"
+                f"    FROM sys.dm_tran_active_snapshot_database_transactions\n"
+                f"    ORDER BY elapsed_time_seconds DESC;\n"
+            )
+
+        # Signal B — PAGELATCH
+        if pagelatch_count >= 3:
+            ctx += f"  Signal B — Allocation contention: {pagelatch_count} session(s) on PAGELATCH_EX/UP (wait_resource '2:*')\n"
+            for _, r in resource_df[resource_df.get("wait_resource", pd.Series(dtype=str)).str.startswith("2:", na=False)].head(3).iterrows() \
+                    if "wait_resource" in resource_df.columns else []:
+                ctx += (
+                    f"    session={r.get('session_id')}  "
+                    f"wait={r.get('wait_type')}  wait_ms={r.get('wait_time')}  "
+                    f"resource={r.get('wait_resource')}\n"
+                )
+
+        # Signal C — file capacity
+        if file_count > 0:
+            ctx += (
+                f"  Signal C — File capacity: {file_count} data file(s) >={file_pct_max:.1f}% used\n"
+            )
+            for _, r in resource_df[resource_df.get("pct_used", pd.Series(dtype=float)).fillna(0) > 0].head(4).iterrows() \
+                    if "pct_used" in resource_df.columns else []:
+                ctx += (
+                    f"    file='{r.get('file_name')}'  "
+                    f"size_mb={r.get('size_mb')}  used_mb={r.get('used_mb')}  "
+                    f"free_mb={r.get('free_mb')}  pct_used={r.get('pct_used')}%\n"
+                )
+            ctx += (
+                "    RISK: if autogrowth is disabled or disk is full, next allocation\n"
+                "    fails with error 1101 or 1105 — ALL writes to tempdb will fail.\n"
+                "    Check: EXEC tempdb..sp_spaceused; and disk free space immediately.\n"
+            )
+
+        # Signal D — net growth
+        if net_count > 0:
+            ctx += (
+                f"  Signal D — Net accumulation: {net_count} session(s) holding >=100MB net\n"
+            )
+            for _, r in resource_df[resource_df.get("net_tempdb_mb", pd.Series(dtype=float)).fillna(0) >= 100].head(3).iterrows() \
+                    if "net_tempdb_mb" in resource_df.columns else []:
+                ctx += (
+                    f"    session={r.get('session_id')}  "
+                    f"net_tempdb_mb={r.get('net_tempdb_mb')}  "
+                    f"user_obj_alloc_mb={r.get('user_obj_alloc_mb')}  "
+                    f"internal_obj_alloc_mb={r.get('internal_obj_alloc_mb')}  "
+                    f"status={r.get('session_status')}  "
+                    f"elapsed_sec={r.get('elapsed_sec')}  "
+                    f"db={r.get('database_name')}\n"
+                )
+            ctx += (
+                "    NOTE: net accumulation without active spill = session holding\n"
+                "    space it allocated but has not released. Common causes:\n"
+                "    open cursor, global temp table (#table not dropped), ETL that\n"
+                "    creates staging tables and abandons them mid-process.\n"
+            )
 
     return ctx
 
