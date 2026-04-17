@@ -156,7 +156,9 @@ AI_SQL_Analyzer/                    ← project root
 ├── SECURITY.md                     ← Security reference: permissions & data handling
 │
 ├── docs/
-│   └── LLM_PROMPT_STRUCTURE.md     ← Field-by-field annotation of what the AI receives
+│   ├── CHANGES.md               ← Version history — what changed in each release and why
+│   ├── TESTING.md               ← Test suite guide — all 453 tests, how to run, what each covers
+│   └── LLM_PROMPT_STRUCTURE.md  ← Field-by-field annotation of what the AI receives
 │
 ├── database/sqlserver/             ← Idempotent migration scripts (run in order)
 │   └── 007_security_reference.sql  ← GRANT statements for opsinsights_svc + DBA verification query
@@ -1154,100 +1156,37 @@ EMAIL_PASSWORD=your_app_password
 
 ## 17. Security Model
 
-See `SECURITY.md` for the complete security reference. See `database/sqlserver/007_security_reference.sql` for the SQL Server DBA verification query — confirms `VIEW SERVER STATE` and `SQLAgentReaderRole`. All table-level permissions (incidents, snapshots, job history) are in Neon PostgreSQL, not SQL Server.
+The complete security reference is in **`SECURITY.md`** at the project root. It covers service account permissions, what data is sent to the AI (and what is never sent), sanitisation enforcement, credential rotation, and the OWASP A02 secrets policy — all in one place, without requiring the reader to dig through source code.
 
-### OWASP A02 — Secrets sourcing
+Quick reference — minimum permissions required:
 
-All secrets (passwords, API keys) are read exclusively from the process environment. `python-dotenv` loads `.env` into `os.environ` at startup; the values never appear as code literals. Three valid sourcing methods in priority order:
-
-1. **Shell environment** — `export ANTHROPIC_API_KEY=sk-ant-...` (highest priority, overrides `.env`)
-2. **`.env` file** — git-ignored, local deployments
-3. **Secrets manager** — inject variables before the process starts (Azure Key Vault, AWS Secrets Manager, HashiCorp Vault)
-
-`API_Key_Copy.txt` and `Pwd_saved.txt` must never exist in the project. Both are blocked in `.gitignore` by name and by pattern.
-
-### Authentication modes (DB_AUTH_MODE)
-
-Three modes are supported, configured via `.env`. The default (`sql`) requires no change to existing deployments.
-
-| Mode | Requires | When to use |
+| Component | Where it runs | Permission needed |
 |---|---|---|
-| `sql` | `DB_USER` + `DB_PASSWORD` | Default — standard SQL login |
-| `windows` | Nothing (domain account) | Domain-joined Windows servers — no password stored anywhere |
-| `azuread` | Depends on sub-mode | Azure-hosted workloads |
+| `detect_issues.py` + `collect_snapshots.py` (SQL Server) | Monitored SQL Server | `VIEW SERVER STATE` + `SQLAgentReaderRole` in msdb. No table grants. Never writes to SQL Server. |
+| `detect_issues.py` (PostgreSQL) | Monitored PostgreSQL | `pg_monitor` role only. No write permissions. |
+| All tools (storage) | Neon `opsinsights_kb` | Read/write on `public.*` tables |
 
-For `azuread`, set `DB_AAD_MODE`:
-- `msi` — Managed Identity. No credentials at all. Ideal for Azure VM, App Service, AKS.
-- `password` — AAD username + password (`DB_USER` + `DB_PASSWORD` required)
-- `integrated` — Kerberos, domain-joined machines
+`sa` is hard-blocked at connection time regardless of `--skip-preflight`. Sanitisation is hardcoded ON — login names SHA256-hashed, host names redacted, SQL text truncated — and cannot be disabled via `.env`.
 
-### DB_TRUST_CERT hardening
-
-`DB_TRUST_CERT` now defaults to `no` in `.env.example` and all documentation. The previous default of `yes` disabled certificate validation for all connections, making TLS traffic vulnerable to interception even though it was encrypted. Set `yes` only for local development with a self-signed certificate. A runtime warning is emitted if `DB_TRUST_CERT=yes` is set for a non-localhost server.
-
-### Service account permissions
-
-| Component | Credential | Database | Permissions |
-|---|---|---|---|
-| `detect_issues.py` (SQL Server evidence) | `opsinsights_svc` | Monitored SQL Server | `VIEW SERVER STATE` + `SQLAgentReaderRole` in msdb. **No table grants — never writes to SQL Server.** |
-| `collect_snapshots.py` (SQL Server evidence) | `opsinsights_svc` | Monitored SQL Server | Same — reads DMVs only, writes snapshots to Neon. |
-| `detect_issues.py` (PostgreSQL evidence) | `opsinsights_monitor` | Monitored PostgreSQL | `pg_monitor` role only. **No write permissions.** |
-| All tools (Neon writes) | `opsinsights_ro` / admin | Neon `opsinsights_kb` | Read/write on all `public.*` tables — incidents, alert_quality, snapshot_*, job_history, query_metrics, runbooks. |
-| `setup_knowledge_base.py` | `opsinsights_admin` | Neon `opsinsights_kb` | `ALL` on `public.runbooks` |
-
-`sa` is hard-blocked in `connections.py` — `_reject_sa()` fires at connection time regardless of `--skip-preflight`. This is defence-in-depth: the check fires even if the startup env validation was bypassed.
-
-### What is sanitised before every AI call
-
-| Field | Treatment |
-|---|---|
-| `login_name` | SHA256 hash → `user_a1b2c3d4` (consistent, deterministic, anonymous) |
-| `host_name` | Replaced with `host_[REDACTED]` |
-| `program_name` | Server identifiers masked with `[SERVER]` (regex: `[A-Z]{2,}\d{2,}`) |
-| `sql_text_prefix` (D8) | Truncated to 120 chars at SQL level — literals never fetched |
-| `query_1`, `query_2` (deadlock) | Truncated to 80 chars in Python |
-| Database names | Optionally hashed if `MASK_DB_NAMES=true` |
-
-Sanitisation is hardcoded `ON` (`SANITIZE_SENSITIVE_FIELDS = True` in `detect_issues.py`) and cannot be disabled via any environment variable.
+See `database/sqlserver/007_security_reference.sql` for the DBA verification query that confirms all permissions are in place.
 
 ---
 
 ## 18. Test Suite
 
-432 tests. Zero database connection required.
+The complete test suite guide is in **`docs/TESTING.md`**. It covers every test file, what each class tests, how to run specific files or keyword filters, and the design decisions behind the suite.
+
+Quick reference:
 
 ```bash
+# Run all tests — no database or API key required
 python run_tests.py
+# Expected: 453 tests, 0 failures
 ```
 
-| Test file | Tests | What it verifies |
-|---|---|---|
-| `test_long_running.py` | 69 | Every scoring branch in `_score_session()` at exact boundary values — `>=WARNING_THRESHOLD_MS` not `>`, mutually exclusive tiers, all 11 score constants, maintenance penalty floor, severity label thresholds |
-| `test_detectors.py` | 65 | All 8 detector pattern functions — "should fire" AND "should NOT fire" cases with exact thresholds (`>80` not `>=80`, `>92`, `>95`) |
-| `test_suppression.py` | 40 | All 4 suppression rules in both directions — midnight-crossing windows, case-insensitive job names, cooldown exact boundary, threshold floor |
-| `test_detect_issues_helpers.py` | 27 | `extract_json_object()` (all 4 response shapes), `_validate_ai_response()` (confidence normalisation, type coercion), `register_issue()`, `validate_schema()` |
-| `test_sanitization.py` | 25 | SHA256 hash consistency, host redaction, program name masking, deadlock query truncation, server context column stripping |
-| `test_preflight.py` | 28 | Environment validation, migration detection, schema checks, Query Store state handling |
-| `test_quality_metrics.py` | 29 | Suppression rate (zero/partial/100%), mean confidence, precision with/without feedback, repeat offenders, detector activity, graceful empty-table degradation |
-| `test_correlation.py` | 15 | Union-find time grouping, blocking window scoping with UTC offset, historical pattern query types |
-| `test_retrieval.py` | 12 | pgvector similarity threshold, runbook type filtering, empty PostgreSQL handling |
-| `test_integration_demo.py` | 20 | Fixture loading, required key validation, D8 pre-scored rows, sanitised login format; API integration tests skip gracefully without `ANTHROPIC_API_KEY` |
-| `test_query_intelligence.py` | 47 | D9 Signals A/B/C/D (index pressure) — constants, threshold boundaries, Signal D alone fires, backward compat 3-arg calls |
-| `test_tempdb_pressure.py` | 46 | D10 all four signals (A/B/C/D) — constants, threshold boundaries, Signal C file capacity, Signal D net growth, all-four-signals pattern, description format |
-| `test_io_saturation.py` | 30 | D11 read/write stall thresholds, PAGEIOLATCH waiter count, both signals independently |
+453 tests across 13 test files covering all detectors, suppression rules, AI validation, sanitisation, preflight checks, quality metrics, runbook retrieval, and correlation logic. The 8 integration tests that make real API calls are automatically skipped unless `ANTHROPIC_API_KEY` is set.
 
-**End-to-end API integration test** (real API calls, ~$0.15–0.25):
-
-```powershell
-# PowerShell (Windows)
-$env:ANTHROPIC_API_KEY = "sk-ant-YOUR_KEY"
-python -m unittest tests.test_integration_demo -v
-```
-
-```bash
-# Linux / macOS
-ANTHROPIC_API_KEY=sk-ant-YOUR_KEY python -m unittest tests.test_integration_demo -v
-```
+See `docs/TESTING.md` for the full per-file breakdown, keyword filter usage, and guidance on adding tests for new detectors.
 
 ---
 
