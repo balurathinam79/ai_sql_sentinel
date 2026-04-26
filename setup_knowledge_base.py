@@ -325,6 +325,150 @@ Investigation steps:
    the workload may have changed and the recommendation is lower priority.
 """},
 
+        # ── query_performance (Signal E — stale statistics) ───────────────────
+        {
+            "title": "Query Intelligence — Signal E: Stale Statistics Causing Plan Regressions",
+            "issue_type": "query_performance",
+            "content": """
+Signal fingerprint (Detector 9 — Signal E):
+- issue_type = query_intelligence (SQL Server D9)
+- Signal E fires: modification_counter >= 10% of table rows
+  AND statistics not updated in the last 24 hours
+  AND table has >= 10,000 rows
+- Source: sys.dm_db_stats_properties CROSS APPLY sys.stats
+
+PERMISSION NOTE:
+sys.dm_db_stats_properties requires SELECT visibility on the statistics columns
+of each object. The detector silently returns empty rowsets for inaccessible
+objects — it will not raise errors, but coverage may be incomplete if
+opsinsights_svc lacks SELECT on some tables. Ensure GRANT VIEW DATABASE STATE
+TO opsinsights_svc is executed in the monitored database during setup.
+
+Why stale statistics cause performance problems:
+The SQL Server query optimizer uses statistics histograms to estimate how many
+rows a predicate will return. These estimates drive the choice of join order,
+join algorithm (nested loops vs hash join vs merge join), memory grant size,
+and index vs scan decision. When modification_counter exceeds 10-20% of rows,
+the histogram is stale and estimates are wrong.
+
+Wrong estimates cascade:
+- Wrong row estimate → wrong join order (small table driven off large table)
+- Wrong row estimate → wrong memory grant → sort/hash spill to tempdb (D10)
+- Wrong row estimate → index seek chosen when scan is faster, or vice versa
+- Repeated wrong estimates → plan instability (Signal B fires alongside Signal E)
+
+This is different from a missing index (Signal A). The index may already exist
+and be perfectly designed — but SQL Server chooses not to use it because it
+thinks 500,000 rows match when actually 50 rows match (or vice versa).
+
+Fix — in order of preference:
+1. Update statistics with FULLSCAN for the specific table (best for skewed data):
+   UPDATE STATISTICS <schema>.<table> WITH FULLSCAN;
+   FULLSCAN reads every row — more accurate than default sampling on skewed data.
+   More I/O intensive but preferred for high-skew columns.
+
+2. Update statistics for the specific statistic object:
+   UPDATE STATISTICS <schema>.<table> <stats_name> WITH FULLSCAN;
+   Use when only one or two statistics objects are stale to minimise I/O.
+
+3. Update all stale statistics across the database:
+   EXEC sp_updatestats;
+   Uses the default sample rate — faster but less accurate than FULLSCAN.
+   Appropriate for initial triage; follow up with FULLSCAN on key tables.
+
+4. If no_recompute = 1 (auto-update disabled on this statistic):
+   The statistic was created with NORECOMPUTE or manually disabled.
+   SQL Server will never auto-update it. Fix:
+   DROP STATISTICS <schema>.<table>.<stats_name>;
+   -- then let SQL Server recreate it automatically, or recreate manually
+   -- without NORECOMPUTE to restore auto-update.
+
+5. Check AUTO_UPDATE_STATISTICS is ON at the database level:
+   SELECT name, is_auto_update_stats_on FROM sys.databases WHERE name = DB_NAME();
+   If OFF: ALTER DATABASE <db> SET AUTO_UPDATE_STATISTICS ON;
+
+IMPORTANT: Do NOT add an index to fix stale statistics.
+The issue is wrong cardinality estimates, not missing index coverage.
+Fixing the statistics is always the correct first action. Once statistics
+are updated, the existing execution plan will be invalidated and the optimizer
+will generate a new plan with accurate estimates.
+
+Escalation:
+- mod_pct > 50% on a frequently-queried table: immediate action required.
+- no_recompute = 1 on production table: audit who disabled auto-update and why.
+- Signal E fires repeatedly on the same tables: schedule regular FULLSCAN
+  maintenance during off-peak hours for high-churn tables.
+"""},
+
+        # ── query_performance (Signal F — implicit conversion) ─────────────────
+        {
+            "title": "Query Intelligence — Signal F: Implicit Type Conversion Blocking Index Seeks",
+            "issue_type": "query_performance",
+            "content": """
+Signal fingerprint (Detector 9 — Signal F):
+- issue_type = query_intelligence (SQL Server D9)
+- Signal F fires: sys.query_store_plan XML contains PlanAffectingConvert warning
+  with ConvertIssue attribute AND execution_count >= 10 in last 7 days
+- Source: sys.query_store_plan (TRY_CAST to XML, .exist() guard, .value() extract)
+- Query Store must be enabled; Signal F is silently skipped if not
+
+What an implicit conversion is:
+When a query compares a column to a value of a different data type, SQL Server
+must convert one side before comparing. If the COLUMN is converted, SQL Server
+must evaluate every row — it cannot use the index to seek directly. The index
+becomes useless for that predicate even though it exists and is perfectly designed.
+
+Example: Column OrderStatus is VARCHAR(20). Application passes NVARCHAR parameter.
+SQL Server must convert every VARCHAR row to NVARCHAR before comparing.
+The execution plan shows: "CONVERT_IMPLICIT(nvarchar(20),[OrderStatus])"
+Result: full table scan on every execution regardless of indexes.
+
+CRITICAL: Do NOT add an index to fix an implicit conversion.
+Adding an index on the converted column will not help — the conversion still
+forces a scan. The index will not be used as a seek for that predicate.
+The fix is always data type alignment.
+
+Common implicit conversion patterns and their fixes:
+
+1. VARCHAR column vs NVARCHAR parameter (most common):
+   Column: VARCHAR(100)   Parameter: NVARCHAR or N'...' literal
+   Detection: convert_issue = 'Cardinality Estimate' or 'Seek Plan'
+   Fix option A — change the literal: WHERE col = 'value'  (not N'value')
+   Fix option B — change the column: ALTER COLUMN col NVARCHAR(100)
+   Fix option C (app fix): ensure ORM/driver sends VARCHAR, not NVARCHAR
+
+2. INT column vs VARCHAR parameter:
+   Column: INT   Parameter: VARCHAR or string from application
+   Fix: CAST the parameter in application code, not the column in SQL.
+   WHERE col = CAST(@param AS INT)  -- note: cast the PARAMETER, not the column
+
+3. DATE column vs DATETIME parameter:
+   Column: DATE   Parameter: DATETIME
+   Fix: WHERE col = CAST(@param AS DATE)  -- temporary; schema change preferred
+
+4. SMALLINT vs INT, TINYINT vs INT:
+   Numeric type promotions. Fix: align column size to application parameter type.
+
+Diagnostic steps:
+1. Find the query text in the evidence (query_text field, 250 chars).
+2. Run EXPLAIN (estimated plan) in SSMS and look for yellow warning triangles
+   on operators — hover to see "Type conversion in expression may affect
+   CardinalityEstimate in query plan choice".
+3. Identify which column and which parameter are mismatched from the warning.
+4. Check the column definition: SELECT COLUMN_NAME, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH
+   FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = '<table>';
+5. Check how the application sends the parameter — ORM type mapping matters.
+
+Escalation:
+- High-frequency query (executions > 1,000/day) with implicit conversion:
+  immediate application fix required — every execution is a full table scan.
+- Multiple queries on the same table all showing implicit conversions:
+  likely a schema design issue (column types not matching ORM defaults).
+  Consider a schema-wide type audit.
+- convert_issue = 'Seek Plan': the optimizer wanted to use an index seek
+  but could not due to the conversion. This is the highest-impact case.
+"""},
+
         # ── query_performance (plan regression) ──────────────────────────────
         {
             "title": "Query Plan Regression — Plan ID Changed, Duration Spiked",

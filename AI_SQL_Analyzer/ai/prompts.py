@@ -124,6 +124,34 @@ def _sqlserver_diagnostic_rules() -> str:
         "    relevant write/read patterns. This tool is a performance detector,\n"
         "    not a full index design advisor. Stick to: add the missing index\n"
         "    (if high selectivity confirmed) or rewrite the query.\n"
+        "- If issue_type = query_intelligence (Signal E — stale statistics):\n"
+        "  * Signal E fires when modification_counter >= 10% of table rows AND\n"
+        "    statistics were not updated in the last 24 hours.\n"
+        "  * Stale statistics cause wrong cardinality estimates → SQL Server\n"
+        "    chooses wrong join order, wrong memory grants, wrong index vs scan.\n"
+        "  * This is CHEAPER to fix than adding an index and should be checked first.\n"
+        "  * Fix: UPDATE STATISTICS <table> WITH FULLSCAN;  (preferred on skewed data)\n"
+        "         Or: EXEC sp_updatestats;  (updates all stale stats in one call)\n"
+        "  * Check no_recompute column — if True, auto-update is disabled on this stat.\n"
+        "    Fix: ALTER INDEX ALL ON <table> REBUILD; or drop and recreate the statistic.\n"
+        "  * Do NOT recommend adding indexes to fix a stale statistics issue.\n"
+        "    The plan regression is from wrong estimates, not from missing indexes.\n"
+        "- If issue_type = query_intelligence (Signal F — implicit conversion):\n"
+        "  * Signal F fires when sys.query_store_plan XML contains a PlanAffectingConvert\n"
+        "    warning (ConvertIssue attribute present) with >= 10 executions in 7 days.\n"
+        "  * An implicit conversion means SQL Server cannot use an index seek because\n"
+        "    the column data type and the parameter/literal data type do not match.\n"
+        "    The optimizer converts every row to compare — this forces a full table scan\n"
+        "    regardless of how many indexes exist on that column.\n"
+        "  * DO NOT recommend adding an index to fix an implicit conversion.\n"
+        "    Adding an index will NOT help — the scan is forced by the type mismatch.\n"
+        "  * Fix requires data type alignment:\n"
+        "    a. Change the column data type to match the parameter.\n"
+        "    b. Change the parameter data type in application code to match the column.\n"
+        "    c. Add an explicit CAST in the WHERE clause only as a temporary measure\n"
+        "       (this still causes a scan but documents the mismatch explicitly).\n"
+        "  * Common mismatches: VARCHAR column vs NVARCHAR parameter (Unicode),\n"
+        "    INT column vs VARCHAR parameter, DATE column vs DATETIME parameter.\n"
         "- If SERVER CONTEXT section is present: check if another database has\n"
         "  significantly higher cpu_ms or logical_reads than the job's database.\n"
         "  If yes, the root cause is EXTERNAL to this database — say so explicitly\n"
@@ -466,6 +494,55 @@ def _build_resource_section_sqlserver(
                 "    space it allocated but has not released. Common causes:\n"
                 "    open cursor, global temp table (#table not dropped), ETL that\n"
                 "    creates staging tables and abandons them mid-process.\n"
+            )
+
+    elif issue_type == "query_intelligence":
+        # Signal E — stale statistics
+        stale_rows = resource_df[
+            resource_df.get("mod_pct", pd.Series(dtype=float)).fillna(0) > 0
+        ] if "mod_pct" in resource_df.columns else pd.DataFrame()
+        if len(stale_rows) > 0:
+            ctx += f"\nQUERY INTELLIGENCE — Signal E: STALE STATISTICS ({len(stale_rows)} object(s)):\n"
+            for _, r in stale_rows.head(5).iterrows():
+                ctx += (
+                    f"  table='{r.get('table_name')}'  "
+                    f"stats='{r.get('stats_name')}'  "
+                    f"rows={int(r.get('table_rows', 0)):,}  "
+                    f"mod_pct={r.get('mod_pct', 0):.1f}%  "
+                    f"hours_since_update={r.get('hours_since_update')}  "
+                    f"no_recompute={r.get('no_recompute')}\n"
+                )
+            ctx += (
+                "  FIX: UPDATE STATISTICS <table> WITH FULLSCAN;\n"
+                "  Or for all tables: EXEC sp_updatestats;\n"
+                "  IMPORTANT: Do NOT add an index to fix stale statistics.\n"
+                "  The plan regression is from wrong cardinality, not missing coverage.\n"
+            )
+
+        # Signal F — implicit conversions
+        conv_rows = resource_df[
+            resource_df.get("convert_issue", pd.Series(dtype=str)).notna()
+        ] if "convert_issue" in resource_df.columns else pd.DataFrame()
+        if len(conv_rows) > 0:
+            ctx += f"\nQUERY INTELLIGENCE — Signal F: IMPLICIT CONVERSION WARNINGS ({len(conv_rows)} query/queries):\n"
+            for _, r in conv_rows.head(5).iterrows():
+                ctx += (
+                    f"  query_id={r.get('query_id')}  "
+                    f"plan_id={r.get('plan_id')}  "
+                    f"convert_issue='{r.get('convert_issue')}'  "
+                    f"executions={r.get('execution_count')}  "
+                    f"avg_logical_reads={r.get('avg_logical_reads')}\n"
+                    f"  query: {str(r.get('query_text', ''))[:200]}\n"
+                )
+            ctx += (
+                "  CRITICAL: Adding an index will NOT fix an implicit conversion.\n"
+                "  The type mismatch forces a full table scan on every execution.\n"
+                "  Fix requires aligning the column data type with the parameter:\n"
+                "  - VARCHAR vs NVARCHAR: fix by adding N prefix to string literals\n"
+                "    or changing column to NVARCHAR to match application.\n"
+                "  - INT vs VARCHAR: fix column or parameter to use consistent type.\n"
+                "  - DATE vs DATETIME: use explicit CAST in WHERE clause temporarily;\n"
+                "    long-term fix is schema or application change.\n"
             )
 
     return ctx

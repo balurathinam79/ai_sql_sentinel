@@ -58,13 +58,17 @@ BUGS FIXED (v3.3.1)
 
 THRESHOLDS
 ----------
-  MISSING_INDEX_IMPACT_THRESHOLD = 100_000   (correct formula, recalibrated)
-  MIN_TABLE_ROWS_FOR_INDEX       = 1_000     (suppress Signal A on tiny tables)
-  PLAN_COUNT_THRESHOLD           = 3
-  PLAN_VARIANCE_THRESHOLD        = 10.0
-  HIGH_AVG_READS                 = 50_000    (logical reads per execution)
-  TOP_RESOURCE_QUERIES           = 10
-  MIN_EXECUTIONS_FOR_STATS       = 5
+  MISSING_INDEX_IMPACT_THRESHOLD    = 100_000   (correct formula, recalibrated)
+  MIN_TABLE_ROWS_FOR_INDEX          = 1_000     (suppress Signal A on tiny tables)
+  PLAN_COUNT_THRESHOLD              = 3
+  PLAN_VARIANCE_THRESHOLD           = 10.0
+  HIGH_AVG_READS                    = 50_000    (logical reads per execution)
+  TOP_RESOURCE_QUERIES              = 10
+  MIN_EXECUTIONS_FOR_STATS          = 5
+  STALE_STATS_MOD_PCT_THRESHOLD     = 10.0      (Signal E: >= 10% modifications)
+  STALE_STATS_HOURS_THRESHOLD       = 24        (Signal E: not updated in 24h)
+  STALE_STATS_MIN_ROWS              = 10_000    (Signal E: skip trivially small tables)
+  MIN_IMPLICIT_CONVERT_EXECUTIONS   = 10        (Signal F: minimum executions to surface)
 
   Signal D thresholds live in index_pressure.py:
     MIN_TABLE_ROWS          = 100_000
@@ -87,6 +91,29 @@ SMALL TABLE SUPPRESSION (Signal A)
   rows. An index on a small table costs nothing and SQL Server will often
   choose a table scan anyway. Only indexes on tables large enough to make
   a meaningful difference in execution plans are surfaced.
+
+STALE STATISTICS — Signal E
+----------------------------
+  Uses sys.dm_db_stats_properties to detect tables with modification_counter
+  >= STALE_STATS_MOD_PCT_THRESHOLD % of rows AND not updated in
+  STALE_STATS_HOURS_THRESHOLD hours. Stale statistics cause wrong cardinality
+  estimates → wrong join order → wrong memory grants → plan regressions.
+
+  PERMISSION NOTE: sys.dm_db_stats_properties requires the login to have
+  SELECT permission on the statistics columns of the object, or to be a member
+  of sysadmin, db_owner, or db_ddladmin. It silently returns empty rowsets for
+  objects the login cannot access — graceful, not fatal. The function is safe
+  to call via CROSS APPLY; it will simply skip inaccessible objects.
+  Ensure opsinsights_svc has GRANT VIEW DATABASE STATE on the monitored database
+  to maximise coverage.
+
+IMPLICIT CONVERSION WARNINGS — Signal F
+-----------------------------------------
+  Queries sys.query_store_plan XML for PlanAffectingConvert warnings using
+  TRY_CAST to XML and the .exist() guard before .value() to avoid XML parse
+  errors. Implicit conversions prevent index seeks — adding an index does NOT
+  fix them. They require data type alignment in the application or schema.
+  Query Store must be enabled for Signal F; silently skipped otherwise.
 """
 
 from __future__ import annotations
@@ -94,20 +121,26 @@ from __future__ import annotations
 import pandas as pd
 
 # ── Thresholds ────────────────────────────────────────────────────────────────
-MISSING_INDEX_IMPACT_THRESHOLD = 100_000   # Bug 2 fix: correct formula, recalibrated
-MIN_TABLE_ROWS_FOR_INDEX       = 1_000     # suppress Signal A on tiny tables
-PLAN_COUNT_THRESHOLD           = 3
-PLAN_VARIANCE_THRESHOLD        = 10.0
-HIGH_AVG_READS                 = 50_000    # Signal C threshold — avg logical reads/exec
-TOP_RESOURCE_QUERIES           = 10
-MIN_EXECUTIONS_FOR_STATS       = 5
+MISSING_INDEX_IMPACT_THRESHOLD  = 100_000   # Bug 2 fix: correct formula, recalibrated
+MIN_TABLE_ROWS_FOR_INDEX        = 1_000     # suppress Signal A on tiny tables
+PLAN_COUNT_THRESHOLD            = 3
+PLAN_VARIANCE_THRESHOLD         = 10.0
+HIGH_AVG_READS                  = 50_000    # Signal C threshold — avg logical reads/exec
+TOP_RESOURCE_QUERIES            = 10
+MIN_EXECUTIONS_FOR_STATS        = 5
+STALE_STATS_MOD_PCT_THRESHOLD   = 10.0     # Signal E: >= 10% row modifications
+STALE_STATS_HOURS_THRESHOLD     = 24       # Signal E: not updated in last 24 hours
+STALE_STATS_MIN_ROWS            = 10_000   # Signal E: skip trivially small tables
+MIN_IMPLICIT_CONVERT_EXECUTIONS = 10       # Signal F: minimum executions to surface
 
 
 def detect_query_intelligence_pattern(
-    missing_idx_df:     pd.DataFrame,
+    missing_idx_df:      pd.DataFrame,
     plan_instability_df: pd.DataFrame,
-    top_resource_df:    pd.DataFrame,
-    index_pressure_df:  pd.DataFrame = None,   # Signal D — backward-compatible default
+    top_resource_df:     pd.DataFrame,
+    index_pressure_df:   pd.DataFrame = None,   # Signal D — backward-compatible default
+    stale_stats_df:      pd.DataFrame = None,   # Signal E — backward-compatible default
+    implicit_convert_df: pd.DataFrame = None,   # Signal F — backward-compatible default
 ) -> bool:
     """
     Returns True if any signal crosses its threshold.
@@ -118,6 +151,11 @@ def detect_query_intelligence_pattern(
               NOT merely because plan cache has any entries.
     Signal D: delegates to detect_index_pressure_pattern() from index_pressure.py.
               Returns False when index_pressure_df is None (backward compatible).
+    Signal E: any rows with modification_counter >= STALE_STATS_MOD_PCT_THRESHOLD%
+              and hours_since_update > STALE_STATS_HOURS_THRESHOLD.
+              Returns False when stale_stats_df is None (backward compatible).
+    Signal F: any rows with PlanAffectingConvert warnings and >= MIN_IMPLICIT_CONVERT_EXECUTIONS.
+              Returns False when implicit_convert_df is None (backward compatible).
     """
     has_missing_indexes = (
         missing_idx_df is not None and len(missing_idx_df) > 0
@@ -141,29 +179,44 @@ def detect_query_intelligence_pattern(
         from AI_SQL_Analyzer.detectors.index_pressure import detect_index_pressure_pattern
         has_index_pressure = detect_index_pressure_pattern(index_pressure_df)
 
+    # Signal E — stale statistics
+    has_stale_stats = (
+        stale_stats_df is not None and len(stale_stats_df) > 0
+    )
+
+    # Signal F — implicit conversion warnings in Query Store plans
+    has_implicit_conversions = (
+        implicit_convert_df is not None and len(implicit_convert_df) > 0
+    )
+
     return (has_missing_indexes or has_plan_instability
-            or has_expensive_queries or has_index_pressure)
+            or has_expensive_queries or has_index_pressure
+            or has_stale_stats or has_implicit_conversions)
 
 
 def get_query_intelligence_evidence(db_password: str) -> dict[str, pd.DataFrame]:
     """
-    Collect all four evidence DataFrames for SQL Server D9.
+    Collect all six evidence DataFrames for SQL Server D9.
 
     Returns dict with keys:
-        "missing_indexes"  — Signal A: high-impact missing index DMV
-        "plan_instability" — Signal B: Query Store plan variance
-        "top_resource"     — Signal C: high-read queries from dm_exec_query_stats
-        "index_pressure"   — Signal D: unused high-cost indexes (index_pressure.py)
+        "missing_indexes"    — Signal A: high-impact missing index DMV
+        "plan_instability"   — Signal B: Query Store plan variance
+        "top_resource"       — Signal C: high-read queries from dm_exec_query_stats
+        "index_pressure"     — Signal D: unused high-cost indexes (index_pressure.py)
+        "stale_stats"        — Signal E: tables with stale statistics
+        "implicit_conversions" — Signal F: Query Store plans with PlanAffectingConvert
 
     Never raises — all errors caught and logged to stdout.
     """
     from AI_SQL_Analyzer.data_sources.connections import connect_to_sql_server
 
     empty = {
-        "missing_indexes":  pd.DataFrame(),
-        "plan_instability": pd.DataFrame(),
-        "top_resource":     pd.DataFrame(),
-        "index_pressure":   pd.DataFrame(),   # Signal D
+        "missing_indexes":     pd.DataFrame(),
+        "plan_instability":    pd.DataFrame(),
+        "top_resource":        pd.DataFrame(),
+        "index_pressure":      pd.DataFrame(),   # Signal D
+        "stale_stats":         pd.DataFrame(),   # Signal E
+        "implicit_conversions": pd.DataFrame(),  # Signal F
     }
 
     try:
@@ -377,6 +430,103 @@ def get_query_intelligence_evidence(db_password: str) -> dict[str, pd.DataFrame]
         print(f"⚠️  query_intelligence: Signal D (index pressure) skipped: {e}")
         result["index_pressure"] = pd.DataFrame()
 
+    # ── Signal E: Stale statistics ────────────────────────────────────────────
+    # sys.dm_db_stats_properties requires SELECT on statistics columns, or
+    # db_owner / db_ddladmin membership. It returns empty rowsets (not errors)
+    # for objects the login cannot access — safe to CROSS APPLY.
+    # Fires when modification_counter >= STALE_STATS_MOD_PCT_THRESHOLD % of rows
+    # AND hours_since_update > STALE_STATS_HOURS_THRESHOLD.
+    # Stale stats → wrong cardinality → wrong join order / memory grants → regressions.
+    try:
+        result["stale_stats"] = pd.read_sql("""
+        SELECT TOP 20
+            OBJECT_NAME(s.object_id)                           AS table_name,
+            s.name                                             AS stats_name,
+            s.object_id,
+            s.stats_id,
+            sp.last_updated,
+            sp.rows                                            AS table_rows,
+            sp.rows_sampled,
+            sp.modification_counter,
+            ROUND(
+                100.0 * sp.modification_counter / NULLIF(sp.rows, 0), 1
+            )                                                  AS mod_pct,
+            DATEDIFF(HOUR, sp.last_updated, GETDATE())         AS hours_since_update,
+            s.auto_created,
+            s.user_created,
+            s.no_recompute                              -- OFF = auto-update disabled
+        FROM sys.stats s
+        CROSS APPLY sys.dm_db_stats_properties(s.object_id, s.stats_id) sp
+        JOIN sys.objects o ON s.object_id = o.object_id
+        WHERE o.type = 'U'                              -- user tables only
+          AND o.is_ms_shipped = 0
+          AND sp.rows          >= ?                     -- STALE_STATS_MIN_ROWS
+          AND sp.modification_counter >= sp.rows * (? / 100.0)  -- STALE_STATS_MOD_PCT_THRESHOLD
+          AND DATEDIFF(HOUR, sp.last_updated, GETDATE()) > ?     -- STALE_STATS_HOURS_THRESHOLD
+        ORDER BY mod_pct DESC, sp.modification_counter DESC
+        """, conn, params=[STALE_STATS_MIN_ROWS,
+                           STALE_STATS_MOD_PCT_THRESHOLD,
+                           STALE_STATS_HOURS_THRESHOLD])
+    except Exception as e:
+        if "permission" in str(e).lower() or "denied" in str(e).lower():
+            print("ℹ️  query_intelligence: Signal E — statistics visibility limited "
+                  "(opsinsights_svc needs SELECT on stats columns or VIEW DATABASE STATE).")
+        else:
+            print(f"⚠️  query_intelligence: stale stats query failed: {e}")
+        result["stale_stats"] = pd.DataFrame()
+
+    # ── Signal F: Implicit conversion warnings from Query Store plan XML ──────
+    # Uses TRY_CAST to XML in a CROSS APPLY, then .exist() as guard before
+    # .value() — avoids XML parse errors on malformed or truncated plans.
+    # PlanAffectingConvert = data type mismatch forces full table scan.
+    # Adding an index does NOT fix this — type alignment in code/schema is required.
+    # Silently skipped if Query Store is not enabled (catches "Invalid object" error).
+    try:
+        result["implicit_conversions"] = pd.read_sql("""
+        SELECT TOP 10
+            qp.query_id,
+            qp.plan_id,
+            LEFT(ISNULL(qsqt.query_sql_text, ''), 250)    AS query_text,
+            conv.convert_issue,
+            rs.execution_count,
+            rs.avg_logical_reads
+        FROM sys.query_store_plan qp
+        JOIN sys.query_store_query q
+            ON qp.query_id = q.query_id
+        JOIN sys.query_store_query_text qsqt
+            ON q.query_text_id = qsqt.query_text_id
+        CROSS APPLY (
+            SELECT TRY_CAST(qp.query_plan AS xml) AS plan_xml
+        ) px
+        CROSS APPLY (
+            SELECT
+                px.plan_xml.value(
+                    '(//Warnings/PlanAffectingConvert/@ConvertIssue)[1]',
+                    'nvarchar(100)'
+                ) AS convert_issue
+        ) conv
+        JOIN (
+            SELECT
+                plan_id,
+                SUM(count_executions)         AS execution_count,
+                AVG(avg_logical_io_reads)     AS avg_logical_reads
+            FROM sys.query_store_runtime_stats
+            WHERE last_execution_time >= DATEADD(DAY, -7, GETDATE())
+            GROUP BY plan_id
+        ) rs ON qp.plan_id = rs.plan_id
+        WHERE px.plan_xml IS NOT NULL
+          AND px.plan_xml.exist('//Warnings/PlanAffectingConvert') = 1
+          AND conv.convert_issue IS NOT NULL
+          AND rs.execution_count >= ?
+        ORDER BY rs.avg_logical_reads DESC
+        """, conn, params=[MIN_IMPLICIT_CONVERT_EXECUTIONS])
+    except Exception as e:
+        if "query_store" in str(e).lower() or "invalid object" in str(e).lower():
+            print("ℹ️  query_intelligence: Signal F skipped — Query Store not enabled.")
+        else:
+            print(f"⚠️  query_intelligence: implicit conversion query failed: {e}")
+        result["implicit_conversions"] = pd.DataFrame()
+
     try:
         conn.close()
     except Exception:
@@ -386,17 +536,17 @@ def get_query_intelligence_evidence(db_password: str) -> dict[str, pd.DataFrame]
 
 
 def build_query_intelligence_description(
-    missing_idx_df:     pd.DataFrame,
+    missing_idx_df:      pd.DataFrame,
     plan_instability_df: pd.DataFrame,
-    top_resource_df:    pd.DataFrame,
-    index_pressure_df:  pd.DataFrame = None,   # Signal D — backward-compatible default
+    top_resource_df:     pd.DataFrame,
+    index_pressure_df:   pd.DataFrame = None,   # Signal D — backward-compatible default
+    stale_stats_df:      pd.DataFrame = None,   # Signal E — backward-compatible default
+    implicit_convert_df: pd.DataFrame = None,   # Signal F — backward-compatible default
 ) -> str:
     """
     Build human-readable description for register_issue() and the AI prompt.
 
-    Each signal contributes one clause. Signal D is appended when present and
-    above confidence threshold, giving the DBA the complete index picture:
-    tables that need indexes AND tables burdened by unused indexes together.
+    Each signal contributes one clause. Signals E/F appended when present.
     """
     parts = []
 
@@ -456,6 +606,32 @@ def build_query_intelligence_description(
                 parts.append(build_index_pressure_description(index_pressure_df))
         except Exception:
             pass   # Signal D description failure never silences Signals A/B/C
+
+    # Signal E — stale statistics
+    if stale_stats_df is not None and len(stale_stats_df) > 0:
+        top = stale_stats_df.iloc[0]
+        top_mod_pct = float(top.get("mod_pct", 0))
+        top_hours   = int(top.get("hours_since_update", 0))
+        parts.append(
+            f"{len(stale_stats_df)} table(s) with stale statistics. "
+            f"Top: table='{top.get('table_name', '?')}' "
+            f"stats='{top.get('stats_name', '?')}' "
+            f"mod_pct={top_mod_pct:.1f}% "
+            f"last_updated={top_hours}h ago. "
+            f"Stale stats → wrong cardinality → plan regressions."
+        )
+
+    # Signal F — implicit conversion warnings
+    if implicit_convert_df is not None and len(implicit_convert_df) > 0:
+        top = implicit_convert_df.iloc[0]
+        parts.append(
+            f"{len(implicit_convert_df)} query/queries with implicit type conversion "
+            f"warnings (PlanAffectingConvert). "
+            f"Top: query_id={top.get('query_id')} "
+            f"convert_issue='{top.get('convert_issue', '?')}' "
+            f"executions={top.get('execution_count', 0)}. "
+            f"Index seeks blocked — fix requires data type alignment, not an index."
+        )
 
     if not parts:
         return "Query intelligence: no significant findings."
