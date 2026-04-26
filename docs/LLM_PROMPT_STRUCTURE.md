@@ -259,20 +259,28 @@ included when the corresponding DataFrame has rows.
 QUERY INTELLIGENCE ANALYSIS:
 
 SIGNAL A — HIGH-IMPACT MISSING INDEXES (2 found):
-  table='dbo.OrderLines'  impact_score=4,820,000  avg_improvement=87%
+  table='dbo.OrderLines'  table_row_count=4,820,000  impact_score=4,820,000  avg_improvement=87%
     equality_columns: [CustomerID, OrderDate]
     inequality_columns: [Status]
     include_columns: [OrderTotal, LineCount]
     last_sought: 2026-03-15 06:42:11
+    max_col_density: 0.003200  cardinality_warning: no
     sample_query: SELECT ol.OrderTotal FROM dbo.OrderLines ol WHERE ol.Customer
 
-  table='dbo.Sessions'  impact_score=1,240,000  avg_improvement=74%
-    equality_columns: [SessionToken]
-    ...
+  table='dbo.Sessions'  table_row_count=18,400  impact_score=1,240,000  avg_improvement=74%
+    equality_columns: [IsActive]
+    inequality_columns: (none)
+    include_columns: [SessionToken, UserID]
+    last_sought: 2026-03-15 07:01:44
+    max_col_density: 0.500000  cardinality_warning: YES — low cardinality column detected.
+                                Index may be ignored by optimizer.
 
   NOTE: Impact score = seeks × avg_cost × avg_improvement. A high score means the
   optimizer has been asking for this index repeatedly at significant estimated cost.
-  Assess write-amplification before creating — consider rewriting the query instead.
+  Check cardinality_warning FIRST — if YES, do NOT add the index as-is.
+  Low-cardinality columns (boolean, status, type flags) produce indexes SQL Server ignores.
+  Instead: composite index with high-selectivity leading key, query rewrite, or filtered index.
+  Tables < 1,000 rows are suppressed by the detector — all rows shown have >= 1,000 rows.
 
 SIGNAL B — PLAN INSTABILITY (1 query with unstable plans):
   query_hash=0xA3F2...  plan_count=4  executions=1,842 (last 7 days)
@@ -293,6 +301,10 @@ SIGNAL C — TOP RESOURCE CONSUMERS (last 24h):
 
 `qi_combined.attrs` carries `missing_index_count`, `plan_instability_count`, and
 `top_resource_count` so `build_ai_context()` can render only the sub-sections that
+fired. The `MIN_TABLE_ROWS_FOR_INDEX = 1_000` filter is applied at the SQL level —
+rows in `missing_indexes` DataFrame are guaranteed to have `table_row_count >= 1_000`.
+The `cardinality_warning` field is `'no'` for high-selectivity columns and
+`'YES — low cardinality column detected...'` for columns with density >= 0.10.
 have data.
 
 #### Detector 10 — tempdb Pressure

@@ -1,3 +1,47 @@
+## v3.9.0 — D9 Signal A: Cardinality Check and Small Table Suppression
+
+---
+
+### What changed
+
+Detector 9 Signal A (missing index) extended with two new capabilities that address the gap raised in community feedback: the detector was recommending indexes on low-cardinality columns (status, gender, boolean flags) and small tables where those indexes would be ineffective or ignored by the SQL Server optimizer.
+
+### Cardinality check (Signal A)
+
+**Problem it solves:** A high `impact_score` in `sys.dm_db_missing_index_details` does not mean the index will be useful. If the column has low cardinality (few distinct values), SQL Server's optimizer will often choose a table scan anyway because the index is not selective enough. The previous detector had no cardinality information — it passed raw impact scores to the AI which then recommended useless indexes.
+
+**How it works:**
+- Signal A query now joins `sys.stats → sys.stats_columns → sys.dm_db_stats_properties` for the columns named in `equality_columns` and `inequality_columns`
+- Calculates `max_col_density` as `rows_sampled / range_rows` — a proxy for selectivity
+- High density (>= 0.10) means <= 10 distinct values per 100 rows (low cardinality)
+- Surfaces as `cardinality_warning` field: `'YES — low cardinality column detected...'` or `'no'`
+- AI diagnostic rules updated to check `cardinality_warning` before recommending any index
+- When YES: AI recommends composite index with high-selectivity leading key, query rewrite, or filtered/partial index — not the raw missing index suggestion
+
+### Small table suppression (Signal A)
+
+**Problem it solves:** Missing index recommendations on tables with < 1,000 rows are noise — SQL Server table-scans small tables regardless of index presence, and the overhead of maintaining an index on a tiny table is not justified.
+
+**How it works:**
+- New constant `MIN_TABLE_ROWS_FOR_INDEX = 1_000` added
+- Signal A query now joins `sys.partitions` (on `index_id IN (0,1)`) to get accurate table row count
+- `WHERE p.row_count >= ?` filters at the database level before any data reaches Python
+- `table_row_count` surfaced in evidence and description for AI context
+
+### New runbook added
+
+A new `query_performance` runbook added to `setup_knowledge_base.py` covering the `cardinality_warning` decision tree with example SQL for all three fix paths: composite index, query rewrite, and filtered/partial index. Run `python setup_knowledge_base.py --force` after deploying to reload embeddings (count goes from 22 to 23 runbooks).
+
+### Files changed in v3.9.0
+
+| File | Change | Reason |
+|---|---|---|
+| `AI_SQL_Analyzer/detectors/query_intelligence.py` | REPLACE | `MIN_TABLE_ROWS_FOR_INDEX` constant; Signal A SQL query adds `sys.partitions` join and cardinality density subquery; `build_description` updated with `table_row_count` and `cardinality_warning` flag |
+| `AI_SQL_Analyzer/ai/prompts.py` | REPLACE | `_sqlserver_diagnostic_rules` extended with Signal A cardinality check rules and scope boundary (no fillfactor/compression/columnstore) |
+| `setup_knowledge_base.py` | REPLACE | New `query_performance` runbook added: cardinality decision tree, composite/filtered index guidance, small table rule, scope boundary |
+
+---
+
 ## v3.8.0 — Detector 10: Signal C (File Capacity) and Signal D (Net Growth)
 
 ---

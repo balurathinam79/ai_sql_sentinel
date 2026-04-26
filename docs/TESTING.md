@@ -25,7 +25,7 @@ tests/
   test_correlation.py          ← 15 tests: time-overlap grouping, blocking window
   test_retrieval.py            ← 12 tests: runbook retrieval, similarity threshold
   test_integration_demo.py     ← 13 tests: end-to-end AI pipeline (skips without key)
-  test_query_intelligence.py    ← D9: Signals A/B/C threshold bugs, Signal D (index pressure), Signal E (stale stats) — 47 tests
+  test_query_intelligence.py    ← D9: Signals A/B/C threshold bugs, Signal D (index pressure), cardinality + small table suppression — 47 tests
   test_tempdb_pressure.py       ← D10: all four signals (A/B/C/D) — spill, pagelatch, file capacity, net growth — 46 tests
   test_io_saturation.py         ← D11: file-stall + PAGEIOLATCH signals, exact threshold boundaries — 30 tests
   (pg_maintenance tests pending — D12/D13 test file not yet created)
@@ -245,12 +245,12 @@ Signal A tests cover both read-stall and write-stall thresholds independently, i
 | `TestDetectPattern` | Both empty → False; Signal A alone; Signal B alone; both signals |
 | `TestBuildDescription` | Stalled file count, worst DB name, PAGEIOLATCH count; healthy files silent; None safe |
 
-### `test_query_intelligence.py` — D9 tests (47 tests — updated for Signal D/E)
+### `test_query_intelligence.py` — D9 tests (47 tests — updated for Signal D/E and v3.9.0 cardinality)
 
 | Class | Scenarios |
 |---|---|
-| `TestConstants` | `MISSING_INDEX_IMPACT_THRESHOLD` = 100_000; `HIGH_AVG_READS` = 50_000 |
-| `TestMissingIndexSignal` | Impact score at threshold, table name in description, count in description |
+| `TestConstants` | `MISSING_INDEX_IMPACT_THRESHOLD` = 100_000; `HIGH_AVG_READS` = 50_000; `MIN_TABLE_ROWS_FOR_INDEX` = 1_000 |
+| `TestMissingIndexSignal` | Impact score at threshold; table name, row count, cardinality_warning in description; low-cardinality flag appended when YES; count in description |
 | `TestPlanInstabilitySignal` | Plan count boundary, variance ratio, execution count gate |
 | `TestTopResourceSignal` | Signal C threshold-gated (HIGH_AVG_READS); exact boundary; below threshold silent |
 | `TestDetectPattern` | All empty → False; A/B/C/D each alone → True; all four → True |
