@@ -59,6 +59,7 @@ BUGS FIXED (v3.3.1)
 THRESHOLDS
 ----------
   MISSING_INDEX_IMPACT_THRESHOLD = 100_000   (correct formula, recalibrated)
+  MIN_TABLE_ROWS_FOR_INDEX       = 1_000     (suppress Signal A on tiny tables)
   PLAN_COUNT_THRESHOLD           = 3
   PLAN_VARIANCE_THRESHOLD        = 10.0
   HIGH_AVG_READS                 = 50_000    (logical reads per execution)
@@ -70,6 +71,22 @@ THRESHOLDS
     MIN_INDEX_SIZE_MB       = 100
     MIN_WRITES_FOR_OVERHEAD = 50_000
     CONFIDENCE_THRESHOLD    = 60
+
+CARDINALITY NOTE (Signal A)
+---------------------------
+  Signal A joins sys.columns and sys.stats/sys.stats_columns to surface
+  per-column density as a selectivity proxy. Columns with high density
+  (>= 0.10, meaning <= 10 distinct values per 100 rows — low cardinality
+  like status/gender/boolean) are flagged with a cardinality_warning in
+  the evidence. The AI uses this to avoid recommending an index on a column
+  SQL Server will ignore due to poor selectivity.
+
+SMALL TABLE SUPPRESSION (Signal A)
+-----------------------------------
+  Signal A is suppressed for tables with fewer than MIN_TABLE_ROWS_FOR_INDEX
+  rows. An index on a small table costs nothing and SQL Server will often
+  choose a table scan anyway. Only indexes on tables large enough to make
+  a meaningful difference in execution plans are surfaced.
 """
 
 from __future__ import annotations
@@ -78,6 +95,7 @@ import pandas as pd
 
 # ── Thresholds ────────────────────────────────────────────────────────────────
 MISSING_INDEX_IMPACT_THRESHOLD = 100_000   # Bug 2 fix: correct formula, recalibrated
+MIN_TABLE_ROWS_FOR_INDEX       = 1_000     # suppress Signal A on tiny tables
 PLAN_COUNT_THRESHOLD           = 3
 PLAN_VARIANCE_THRESHOLD        = 10.0
 HIGH_AVG_READS                 = 50_000    # Signal C threshold — avg logical reads/exec
@@ -159,6 +177,11 @@ def get_query_intelligence_evidence(db_password: str) -> dict[str, pd.DataFrame]
     # ── Signal A: High-impact missing indexes ─────────────────────────────────
     # Bug 1 fix: removed LEFT JOIN to dm_exec_cached_plans (no link predicate).
     # Bug 2 fix: correct formula includes avg_total_user_cost.
+    # Enhancement: sys.partitions row count filter (MIN_TABLE_ROWS_FOR_INDEX)
+    #   suppresses tiny-table recommendations at the database level.
+    # Enhancement: sys.stats + sys.stats_columns density join surfaces column
+    #   cardinality. High density (>= 0.10) = low cardinality = SQL Server may
+    #   ignore the index. Surfaces as cardinality_warning for the AI.
     try:
         result["missing_indexes"] = pd.read_sql("""
         SELECT TOP 20
@@ -178,12 +201,62 @@ def get_query_intelligence_evidence(db_password: str) -> dict[str, pd.DataFrame]
             migs.avg_user_impact                               AS avg_improvement_pct,
             migs.avg_total_user_cost                           AS avg_query_cost,
             migs.last_user_seek,
-            migs.last_user_scan
+            migs.last_user_scan,
+            p.row_count                                        AS table_row_count,
+            -- Cardinality: max density across stats for equality/inequality columns.
+            -- density = rows_sampled / range_rows.
+            -- High density (>= 0.10) means <= 10 distinct values per 100 rows.
+            -- e.g. 0.50 = only 2 distinct values (boolean/flag); 0.01 = 100 distinct.
+            CAST(
+                ISNULL(
+                    (SELECT MAX(sp.density_vector_rows_sampled * 1.0
+                                / NULLIF(sp.rows_sampled, 0))
+                     FROM sys.stats s
+                     JOIN sys.stats_columns sc ON s.object_id = sc.object_id
+                                               AND s.stats_id = sc.stats_id
+                     CROSS APPLY sys.dm_db_stats_properties(s.object_id, s.stats_id) sp
+                     WHERE s.object_id = mid.object_id
+                       AND sc.column_id IN (
+                           SELECT c.column_id FROM sys.columns c
+                           WHERE c.object_id = mid.object_id
+                             AND (CHARINDEX(c.name, ISNULL(mid.equality_columns,   '')) > 0
+                               OR CHARINDEX(c.name, ISNULL(mid.inequality_columns, '')) > 0)
+                       )
+                    ), 0.0
+                )
+            AS DECIMAL(10,6))                                  AS max_col_density,
+            CASE
+                WHEN ISNULL(
+                    (SELECT MAX(sp.density_vector_rows_sampled * 1.0
+                                / NULLIF(sp.rows_sampled, 0))
+                     FROM sys.stats s
+                     JOIN sys.stats_columns sc ON s.object_id = sc.object_id
+                                               AND s.stats_id = sc.stats_id
+                     CROSS APPLY sys.dm_db_stats_properties(s.object_id, s.stats_id) sp
+                     WHERE s.object_id = mid.object_id
+                       AND sc.column_id IN (
+                           SELECT c.column_id FROM sys.columns c
+                           WHERE c.object_id = mid.object_id
+                             AND (CHARINDEX(c.name, ISNULL(mid.equality_columns,   '')) > 0
+                               OR CHARINDEX(c.name, ISNULL(mid.inequality_columns, '')) > 0)
+                       )
+                    ), 0.0
+                ) >= 0.10
+                THEN 'YES — low cardinality column detected. Index may be ignored by optimizer.'
+                ELSE 'no'
+            END                                                AS cardinality_warning
         FROM sys.dm_db_missing_index_details    mid
         JOIN sys.dm_db_missing_index_groups     mig
           ON mid.index_handle = mig.index_handle
         JOIN sys.dm_db_missing_index_group_stats migs
           ON mig.index_group_handle = migs.group_handle
+        -- Row count from sys.partitions — suppresses tiny tables
+        JOIN (
+            SELECT object_id, SUM(rows) AS row_count
+            FROM sys.partitions
+            WHERE index_id IN (0, 1)
+            GROUP BY object_id
+        ) p ON mid.object_id = p.object_id
         WHERE (
             migs.avg_total_user_cost
             * migs.avg_user_impact
@@ -191,8 +264,9 @@ def get_query_intelligence_evidence(db_password: str) -> dict[str, pd.DataFrame]
             / 100.0
         ) >= ?
           AND mid.database_id = DB_ID()
+          AND p.row_count     >= ?
         ORDER BY impact_score DESC
-        """, conn, params=[MISSING_INDEX_IMPACT_THRESHOLD])
+        """, conn, params=[MISSING_INDEX_IMPACT_THRESHOLD, MIN_TABLE_ROWS_FOR_INDEX])
     except Exception as e:
         print(f"⚠️  query_intelligence: missing index query failed: {e}")
         result["missing_indexes"] = pd.DataFrame()
@@ -329,11 +403,19 @@ def build_query_intelligence_description(
     # Signal A — missing indexes
     if missing_idx_df is not None and len(missing_idx_df) > 0:
         top = missing_idx_df.iloc[0]
+        cardinality_flag = ""
+        if str(top.get("cardinality_warning", "no")).startswith("YES"):
+            cardinality_flag = (
+                " WARNING: low-cardinality column detected — "
+                "verify selectivity before adding index."
+            )
         parts.append(
             f"{len(missing_idx_df)} high-impact missing index suggestion(s). "
             f"Top: table='{top.get('table_name', '?')}' "
+            f"({int(top.get('table_row_count', 0)):,} rows) "
             f"impact={int(top.get('impact_score', 0)):,} "
             f"avg_improvement={top.get('avg_improvement_pct', 0):.0f}%."
+            f"{cardinality_flag}"
         )
 
     # Signal B — plan instability

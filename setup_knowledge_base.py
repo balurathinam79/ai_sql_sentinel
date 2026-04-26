@@ -222,6 +222,30 @@ Investigation steps (first 3 minutes):
 
 2. Identify what the head blocker is running:
    DBCC INPUTBUFFER(<blocking_session_id>);
+   -- Shows the last statement sent to SQL Server by that session.
+   -- LIMITATION: DBCC INPUTBUFFER only shows the last batch submitted.
+   -- If the session is inside a stored procedure, you need the full batch context:
+
+2b. Get full SQL text of the head blocker (required for stored procedures):
+   SELECT s.session_id,
+          s.status,
+          s.open_transaction_count,
+          SUBSTRING(st.text,
+              (r.statement_start_offset / 2) + 1,
+              ((CASE r.statement_end_offset
+                  WHEN -1 THEN DATALENGTH(st.text)
+                  ELSE r.statement_end_offset END
+                - r.statement_start_offset) / 2) + 1
+          ) AS current_statement,
+          st.text AS full_batch
+   FROM sys.dm_exec_sessions s
+   LEFT JOIN sys.dm_exec_requests r ON s.session_id = r.session_id
+   OUTER APPLY sys.dm_exec_sql_text(
+       COALESCE(r.sql_handle, s.prev_error_sqlhandle)
+   ) st
+   WHERE s.session_id = <blocking_session_id>;
+   -- current_statement isolates the exact line executing within a stored procedure.
+   -- full_batch shows the entire procedure or batch for full context.
 
 3. Check for open transactions:
    SELECT session_id, open_transaction_count, login_name
@@ -243,6 +267,63 @@ Escalation:
 - If blocking chain grows > 10 sessions: escalate immediately — cascading failure risk.
 """
         },
+
+        # ── query_performance (Signal A cardinality + small table) ───────────
+        {
+            "title": "Query Intelligence — Missing Index Signal A: Cardinality and Small Table Rules",
+            "issue_type": "query_performance",
+            "content": """
+Signal fingerprint (Detector 9 — Signal A):
+- issue_type = query_intelligence (SQL Server D9)
+- Signal A fires: dm_db_missing_index_details impact_score >= 100,000
+  AND table_row_count >= 1,000 (small tables suppressed at detector level)
+- cardinality_warning field populated from sys.stats density analysis
+- equality_columns / inequality_columns identify which columns are involved
+
+CRITICAL: Check cardinality_warning BEFORE recommending an index
+
+If cardinality_warning starts with 'YES — low cardinality':
+  The column has high density (>= 0.10) meaning <= 10 distinct values per
+  100 rows. Examples: status, gender, is_active, type_code, boolean flags.
+  SQL Server's optimizer will often IGNORE an index on such a column and
+  choose a table scan, because the index is not selective enough to narrow
+  rows meaningfully.
+
+  DO NOT recommend adding the index as-is. Instead recommend one of:
+  a. COMPOSITE INDEX — put a high-selectivity column first, low-cardinality second:
+     CREATE INDEX idx_<table>_<highcard_col>_<lowcard_col>
+     ON <table> (<high_cardinality_col>, <low_cardinality_col>);
+  b. QUERY REWRITE — filter on a high-cardinality column first in the WHERE clause.
+  c. FILTERED INDEX — cover only the specific value needed:
+     CREATE INDEX idx_<table>_active ON <table> (<col>) WHERE status = 'ACTIVE';
+     This is selective because it only covers rows matching that single value.
+
+If cardinality_warning is 'no':
+  Column has good selectivity. Proceed with standard missing index recommendation:
+  CREATE INDEX idx_<table>_<equality_cols> ON <table> (<equality_cols>)
+  INCLUDE (<included_columns>);
+  Put equality columns before inequality columns. Use INCLUDE for SELECT-only columns.
+
+Small table rule (already enforced by detector):
+  Signal A suppresses tables with < 1,000 rows. If a table appears in the evidence
+  it has >= 1,000 rows. Use judgment for tables 1,000–10,000 rows — SQL Server
+  will table scan under ~100 rows regardless of index presence.
+
+Scope of this tool:
+  This tool is a performance DETECTOR not a full index design advisor.
+  DO NOT recommend fillfactor, compression (ROW/PAGE), or columnstore indexes
+  unless the evidence explicitly shows the relevant write/read patterns.
+  These decisions require workload profiling outside the scope of this detector.
+  Stick to: add the missing index with correct column order, or rewrite the query.
+
+Investigation steps:
+1. Check cardinality_warning field — this determines the entire recommendation path.
+2. Review equality_columns and inequality_columns in the evidence.
+3. Check if an existing index already covers these columns partially.
+4. Confirm table_row_count — larger tables need indexes more urgently.
+5. Review last_user_seek / last_user_scan — if no activity in 30 days,
+   the workload may have changed and the recommendation is lower priority.
+"""},
 
         # ── query_performance (plan regression) ──────────────────────────────
         {
@@ -436,6 +517,13 @@ Recommended actions:
 2. Create missing index on contested_object to narrow lock scope to row level.
 3. Enable RCSI: ALTER DATABASE <db> SET READ_COMMITTED_SNAPSHOT ON;
 4. Break long transactions into smaller batches with explicit COMMIT per batch.
+5. Temporary mitigation for batch jobs that can retry: set DEADLOCK_PRIORITY LOW
+   so the batch is always chosen as the victim (not the interactive session):
+   SET DEADLOCK_PRIORITY LOW;
+   -- Add this at the top of the batch or stored procedure that can safely retry.
+   -- The session will receive error 1205 and roll back — application must catch and retry.
+   -- This does NOT fix the deadlock — it only controls which session is the victim.
+   -- Remove once the root cause (table access order or missing index) is fixed.
 
 Escalation:
 - Same deadlock pattern repeating daily: application code fix required.
@@ -464,6 +552,46 @@ Most likely causes:
 1. Stale statistics → wildly overestimated row count → query requests 10x more memory.
 2. Too many concurrent large queries competing for the grant pool.
 3. max server memory configured too low for the current workload.
+
+Investigation steps (first 3 minutes):
+1. Identify which sessions are waiting vs which have been granted memory:
+   SELECT pool_id,
+          total_memory_kb,
+          available_memory_kb,
+          granted_memory_kb,
+          used_memory_kb,
+          grantee_count,     -- sessions currently running with a grant
+          waiter_count,      -- sessions waiting for a grant
+          resource_semaphore_id  -- 0 = large queries, 1 = small queries (<5MB)
+   FROM sys.dm_exec_query_resource_semaphores;
+   -- waiter_count > 0 confirms RESOURCE_SEMAPHORE is the active bottleneck.
+   -- If grantee_count is low but waiter_count is high: a few large grants blocking many.
+
+2. Find which queries hold the largest grants (the root cause sessions):
+   SELECT r.session_id,
+          r.wait_type,
+          mg.requested_memory_kb,
+          mg.granted_memory_kb,
+          mg.used_memory_kb,
+          mg.ideal_memory_kb,
+          mg.grant_time,          -- NULL = still waiting for grant
+          st.text                 AS sql_text
+   FROM sys.dm_exec_requests r
+   JOIN sys.dm_exec_query_memory_grants mg ON r.session_id = mg.session_id
+   CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) st
+   ORDER BY mg.granted_memory_kb DESC;
+   -- IMPORTANT: SQL Server caps a single query grant at 25% of total query memory.
+   -- A query requesting more than 25% will have its grant reduced to 25%.
+   -- If 3-4 queries each hold 25% grants, the next query must wait regardless of
+   -- how much total memory the server has. This is why adding RAM alone does not
+   -- always fix RESOURCE_SEMAPHORE waits.
+
+3. Check max server memory configuration:
+   SELECT name, value_in_use
+   FROM sys.configurations
+   WHERE name = 'max server memory (MB)';
+   -- Leave at least 10-15% of physical RAM for the OS.
+   -- Recommended: Total RAM - 10GB for servers > 32GB.
 
 Recommended actions:
 1. Update statistics on tables in memory-heavy queries:
@@ -499,13 +627,55 @@ Most likely causes:
 2. Sudden session surge — all sessions running simultaneously.
 3. Maintenance job (index rebuild, stats update) running during business hours.
 4. Plan regression switched a seek to a scan — CPU usage multiplied.
+5. Excessive parallelism — a single query consuming all CPU cores via parallel threads.
+
+Investigation steps (first 3 minutes):
+1. Find the top CPU consumers right now:
+   SELECT TOP 10
+          r.session_id,
+          r.cpu_time,
+          r.total_elapsed_time,
+          r.logical_reads,
+          r.wait_type,
+          r.status,
+          DB_NAME(r.database_id) AS db_name,
+          st.text                AS sql_text
+   FROM sys.dm_exec_requests r
+   CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) st
+   WHERE r.session_id > 50
+   ORDER BY r.cpu_time DESC;
+
+2. Check for parallelism as the cause (CXPACKET/CXCONSUMER waits):
+   SELECT wait_type, wait_time_ms, blocking_session_id
+   FROM sys.dm_exec_requests
+   WHERE wait_type IN ('CXPACKET', 'CXCONSUMER')
+     AND session_id > 50;
+   -- CXPACKET/CXCONSUMER waits indicate parallel query threads waiting on each other.
+   -- High CXPACKET often means one slow parallel thread is holding back all others.
+   -- This is caused by data skew, a missing index, or MAXDOP too high for the workload.
+   -- DO NOT reduce MAXDOP server-wide without confirming parallelism is the cause first.
+   -- Query-level OPTION(MAXDOP 1) is safer — test on the specific offending query.
+
+3. Check server-level wait stats to confirm CPU as the dominant wait category:
+   SELECT TOP 10 wait_type, wait_time_ms, waiting_tasks_count,
+          wait_time_ms / NULLIF(waiting_tasks_count, 0) AS avg_wait_ms
+   FROM sys.dm_os_wait_stats
+   WHERE wait_type NOT IN (
+       'SLEEP_TASK','BROKER_TO_FLUSH','BROKER_EVENTHANDLER',
+       'XE_TIMER_EVENT','XE_DISPATCHER_WAIT','CLR_AUTO_EVENT',
+       'DISPATCHER_QUEUE_SEMAPHORE','DBMIRROR_EVENTS_QUEUE','SQLTRACE_INCREMENTAL_FLUSH_SLEEP'
+   )
+   ORDER BY wait_time_ms DESC;
 
 Recommended actions:
 1. Kill or throttle the top CPU consumer (with DBA approval).
 2. Create missing index on the top-consuming query.
 3. Reschedule maintenance jobs to off-peak window.
 4. Force the good plan via Query Store if plan regression caused the scan.
-5. Set MAXDOP to prevent a single query monopolizing all CPU cores.
+5. If CXPACKET confirmed as root cause: set MAXDOP at query level first:
+   OPTION (MAXDOP 4)  -- test before applying server-wide
+   -- Server-wide MAXDOP change: EXEC sp_configure 'max degree of parallelism', 4; RECONFIGURE;
+   -- Rule of thumb: MAXDOP = number of physical cores per NUMA node, maximum 8.
 
 Escalation:
 - avg_sql_cpu_pct > 90% sustained > 15 minutes: immediate escalation.
@@ -1556,6 +1726,15 @@ Recommended actions for Sub-signal B (XID wraparound — URGENT):
    VACUUM FREEZE <schema>.<table>;
    -- This freezes all XIDs. May take minutes to hours on large tables.
    -- DO THIS NOW — waiting risks a forced freeze that blocks all writes.
+
+   CRITICAL WARNING — DO NOT USE VACUUM FULL during wraparound recovery:
+   VACUUM FULL requires assigning a new XID to complete. When the database is
+   already near the XID limit, VACUUM FULL can itself fail or consume the last
+   available XIDs and push the database into emergency shutdown. PostgreSQL's
+   official documentation explicitly states: "Do not use VACUUM FULL in this
+   scenario." Use VACUUM FREEZE instead — it freezes old XIDs without requiring
+   a new XID assignment. On very large tables, pg_repack is the production-safe
+   alternative for reclaiming space without exclusive locks.
 
 2. If xid_age between 500M and 1.5B (WARNING): plan maintenance window
    -- Schedule VACUUM FREEZE during a low-traffic window
