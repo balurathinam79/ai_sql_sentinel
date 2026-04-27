@@ -999,6 +999,419 @@ Escalation:
 """
         },
 
+        # ── compound: uncommitted_transaction (blocking + log truncation) ─────
+        {
+            "title": "Uncommitted Transaction Blocking Log Truncation — Cascade to 9002 Risk",
+            "issue_type": "blocking",
+            "content": """
+Signal fingerprint (multi-detector compound pattern):
+- issue_type = blocking (D2) AND long_running_execution (D8) fire concurrently
+- sys.databases.log_reuse_wait_desc = 'ACTIVE_TRANSACTION' on affected database
+- The blocking head-blocker session has open_transaction_count > 0
+- Log space used percentage rising — check sys.dm_db_log_space_usage
+
+Why this is different from standard blocking:
+Standard blocking runbook: find the head blocker, assess, kill if appropriate.
+This runbook: the head blocker is holding an open transaction that is preventing
+log truncation. Killing it will trigger ROLLBACK which may take longer than the
+original block. The log will continue to grow during rollback. If disk space is
+limited, error 9002 (transaction log full) will stop ALL writes to the database.
+
+This is one of the most dangerous compound scenarios in SQL Server production.
+It does not manifest until the log is nearly full — by which point it is too late
+for graceful resolution.
+
+Diagnostic query (VIEW SERVER STATE + VIEW DATABASE STATE):
+  SELECT
+      at.transaction_id,
+      at.transaction_begin_time,
+      DATEDIFF(MINUTE, at.transaction_begin_time, GETDATE()) AS open_minutes,
+      es.session_id,
+      es.login_name,
+      es.open_transaction_count,
+      er.wait_type,
+      er.blocking_session_id,
+      dt.database_transaction_log_bytes_used / 1048576   AS log_used_mb,
+      d.name                                             AS database_name,
+      d.log_reuse_wait_desc
+  FROM sys.dm_tran_active_transactions    at
+  JOIN sys.dm_tran_session_transactions   st ON at.transaction_id = st.transaction_id
+  JOIN sys.dm_tran_database_transactions  dt ON at.transaction_id = dt.transaction_id
+  JOIN sys.databases                       d ON dt.database_id    = d.database_id
+  JOIN sys.dm_exec_sessions               es ON st.session_id     = es.session_id
+  LEFT JOIN sys.dm_exec_requests          er ON es.session_id     = er.session_id
+  WHERE at.transaction_type = 1              -- read-write transactions only
+    AND d.log_reuse_wait_desc = 'ACTIVE_TRANSACTION'
+  ORDER BY open_minutes DESC;
+
+Note: transaction_type = 1 is read-write only. Read-only transactions (type 2)
+do not hold the log open. System (type 3) and distributed (type 4) are separate
+failure modes not addressed by this runbook.
+
+Check rollback duration before killing:
+  SELECT session_id, percent_complete, estimated_completion_time,
+         command, status
+  FROM sys.dm_exec_requests
+  WHERE command IN ('ROLLBACK', 'KILLED/ROLLBACK');
+  -- estimated_completion_time is in milliseconds
+  -- Do NOT kill the session if rollback will take longer than the current block
+
+Check current log space:
+  SELECT database_id,
+         total_log_size_in_bytes   / 1048576.0  AS log_size_mb,
+         used_log_space_in_bytes   / 1048576.0  AS used_mb,
+         used_log_space_in_percent              AS pct_used
+  FROM sys.dm_db_log_space_usage;
+
+Fix sequence:
+1. Confirm log_reuse_wait_desc = 'ACTIVE_TRANSACTION' — not CHECKPOINT, LOG_BACKUP, etc.
+2. Identify the open transaction session_id and its log_used_mb.
+3. Check percent_complete on any existing ROLLBACK for that session.
+4. If log > 80% full AND rollback would take > 10 minutes: expand log file first.
+   ALTER DATABASE <db> MODIFY FILE (NAME='<log_name>', SIZE=<new_size>MB);
+5. Kill the session: KILL <session_id>; — rollback starts immediately.
+6. Monitor percent_complete until rollback completes.
+7. Log truncation will not occur until next checkpoint or log backup (FULL recovery).
+   Execute: BACKUP LOG <db> TO DISK='NUL'; -- emergency truncation (FULL recovery)
+   Or: CHECKPOINT; -- (SIMPLE recovery)
+8. Structural fix: review application transaction management. Consider RCSI
+   to reduce lock duration. Ensure all transactions have explicit COMMIT/ROLLBACK.
+
+Escalation:
+- log_pct_used > 90% AND rollback estimated > 15 minutes: immediate DBA escalation.
+  Database will stop accepting writes when log reaches 100%.
+- log_reuse_wait_desc NOT 'ACTIVE_TRANSACTION' after kill: different root cause.
+  Check for REPLICATION, AVAILABILITY_REPLICA, LOG_BACKUP as next wait desc.
+"""},
+
+        # ── compound: job_blocked (job slowdown + blocking concurrent) ────────
+        {
+            "title": "Job Slowdown Caused Entirely by Blocking — Not a Query Regression",
+            "issue_type": "job_performance",
+            "content": """
+Signal fingerprint (multi-detector compound pattern):
+- issue_type = job_performance (D1) AND blocking (D2) fire in same time window
+- D1: job duration >= 2x baseline from job_history
+- D2: LCK_M_* wait type or blocking_session_id > 0 on SQL Agent job session
+- Concurrent issue context shows both detectors in the same 15-minute window
+
+Why this is different from standard job slowdown:
+Standard job slowdown runbook: investigate query plan, statistics, index fragmentation.
+This runbook: the job has not regressed. It is waiting on a lock held by another session.
+The query plan is irrelevant. Statistics are irrelevant. The job will recover the moment
+the block is resolved. Acting on the job internals wastes time and may introduce risk.
+
+Diagnostic query (VIEW SERVER STATE):
+  SELECT
+      r.session_id,
+      r.blocking_session_id,
+      r.wait_type,
+      r.wait_time               / 1000  AS wait_seconds,
+      r.total_elapsed_time      / 1000  AS elapsed_seconds,
+      r.logical_reads,
+      s.program_name,
+      s.login_name,
+      DB_NAME(r.database_id)            AS database_name,
+      SUBSTRING(st.text,
+          (r.statement_start_offset/2)+1,
+          ((CASE r.statement_end_offset WHEN -1 THEN DATALENGTH(st.text)
+            ELSE r.statement_end_offset END - r.statement_start_offset)/2)+1
+      )                                 AS current_statement
+  FROM sys.dm_exec_requests    r
+  JOIN sys.dm_exec_sessions    s  ON r.session_id = s.session_id
+  CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) st
+  WHERE r.blocking_session_id > 0
+    AND r.session_id > 50
+    AND s.program_name LIKE 'SQLAgent%'  -- scope to SQL Agent sessions
+  ORDER BY r.wait_time DESC;
+
+Confirmation step — verify the job session is the blocked one:
+  SELECT session_id, blocking_session_id, wait_type, wait_time / 1000 AS wait_sec,
+         program_name, status
+  FROM sys.dm_exec_sessions s
+  JOIN sys.dm_exec_requests r ON s.session_id = r.session_id
+  WHERE s.program_name LIKE 'SQLAgent - TSQL JobStep%'
+    AND r.blocking_session_id > 0;
+
+Fix sequence:
+1. Confirm the job session (program_name LIKE 'SQLAgent%') is the blocked session.
+2. Identify the blocking_session_id (the head blocker).
+3. Apply the standard blocking resolution process:
+   - DBCC INPUTBUFFER(<blocking_session_id>) to identify what it is running.
+   - Check sys.dm_exec_sql_text via sql_handle for stored procedure context.
+   - Determine if the blocker is idle-in-transaction (open txn, no active request).
+4. Once the block resolves, verify job duration returns to baseline on next run.
+5. Do NOT retune the job's queries, rebuild indexes, or update statistics
+   unless the job remains slow AFTER blocking is fully resolved.
+
+Important distinction:
+  Block resolved → job slow: investigate query internals (use job slowdown runbook).
+  Block resolved → job normal: blocking was the entire cause. No query work needed.
+
+Escalation:
+- Job has been blocked for > 30 minutes: escalate to DBA — job SLA at risk.
+- Blocking session is a user-facing application session: coordinate with app team
+  before killing — a rollback may impact the end user's transaction.
+"""},
+
+        # ── compound: plan_regression_cpu (CPU pressure + plan instability) ────
+        {
+            "title": "CPU Spike Caused by Plan Regression — Force Good Plan Before Tuning",
+            "issue_type": "cpu_pressure",
+            "content": """
+Signal fingerprint (multi-detector compound pattern):
+- issue_type = cpu_pressure (D6) AND query_intelligence Signal B fire concurrently
+- D6: avg_sql_cpu_pct > 80% OR max_sql_cpu_pct > 95% sustained
+- D9 Signal B: >= 3 distinct plans for the same query_id, worst/best ratio >= 10x
+- Both signals fire in the same detection window
+
+Why this is different from standard CPU saturation:
+Standard CPU runbook: check CXPACKET parallelism, top CPU consumers, MAXDOP.
+This runbook: a single query has switched to a bad plan. The entire CPU spike is
+caused by one regression, not by general load increase. Setting MAXDOP or adding
+indexes will not fix it. Forcing the good plan from Query Store will resolve it
+immediately. This is the first action — before any other CPU investigation.
+
+Diagnostic query — identify the regressed query and its plans:
+  SELECT
+      q.query_id,
+      LEFT(qt.query_sql_text, 300)               AS query_text,
+      p.plan_id,
+      p.last_compile_start_time,
+      p.is_forced_plan,
+      p.plan_forcing_type_desc,
+      rs.avg_cpu_time          / 1000.0          AS avg_cpu_ms,
+      rs.avg_duration          / 1000.0          AS avg_duration_ms,
+      rs.count_executions,
+      rs.last_execution_time
+  FROM sys.query_store_plan            p
+  JOIN sys.query_store_query           q  ON p.query_id      = q.query_id
+  JOIN sys.query_store_query_text      qt ON q.query_text_id = qt.query_text_id
+  JOIN sys.query_store_runtime_stats   rs ON p.plan_id       = rs.plan_id
+  WHERE rs.last_execution_time >= DATEADD(HOUR, -2, GETDATE())
+    AND rs.count_executions    >= 5
+  ORDER BY rs.avg_cpu_time DESC;
+
+Identify the good plan vs the bad plan:
+  -- For a specific query_id, compare plans:
+  SELECT plan_id, avg_duration / 1000.0 AS avg_ms, count_executions,
+         last_execution_time, is_forced_plan
+  FROM sys.query_store_plan p
+  JOIN sys.query_store_runtime_stats rs ON p.plan_id = rs.plan_id
+  WHERE p.query_id = <query_id_from_above>
+  ORDER BY avg_duration;
+  -- Lowest avg_duration = the good plan. Note its plan_id.
+
+Check if is_forced_plan = 1 on the bad plan — a previously forced plan that has
+become harmful after statistics update is a common cause of this pattern.
+
+Force the good plan:
+  EXEC sys.sp_query_store_force_plan
+      @query_id = <query_id>,
+      @plan_id  = <good_plan_id>;
+
+Verify CPU drops within 2-3 minutes of forcing the plan.
+
+Root cause investigation (after CPU stabilises):
+  Common causes of plan regression:
+  1. Statistics updated (auto or manual) changed cardinality estimate.
+     Fix: UPDATE STATISTICS <table> WITH FULLSCAN; then unforce plan.
+  2. Parameter sniffing — plan compiled for an atypical parameter value.
+     Fix: OPTION(OPTIMIZE FOR UNKNOWN) or OPTION(RECOMPILE) on the query.
+  3. New index created changed plan choice to a worse alternative.
+     Fix: Test disabling the new index; consider dropping if it causes regressions.
+  4. Compatibility level change altered CE (cardinality estimator) behaviour.
+     Fix: Test with OPTION(USE HINT('FORCE_LEGACY_CARDINALITY_ESTIMATION')).
+
+Fix sequence:
+1. Force the good plan immediately to stop the CPU spike.
+2. Identify root cause (statistics, parameter sniffing, new index, CE change).
+3. Fix root cause.
+4. Unforce plan: EXEC sys.sp_query_store_unforce_plan @query_id=<id>, @plan_id=<id>;
+5. Monitor for 24 hours to confirm plan stays stable.
+
+Escalation:
+- CPU > 95% for > 10 minutes with no plan identified: parallelism or load issue,
+  use standard CPU runbook.
+- Multiple query_ids regressed simultaneously: statistics maintenance job just ran,
+  or server restarted clearing plan cache. Mass regression pattern — different fix.
+"""},
+
+        # ── compound: memory_grant_spill (memory pressure + tempdb spill) ──────
+        {
+            "title": "Memory Grant Undershoot Causing tempdb Spill — Fix Statistics Not RAM",
+            "issue_type": "memory_pressure",
+            "content": """
+Signal fingerprint (multi-detector compound pattern):
+- issue_type = memory_pressure (D5) AND tempdb_pressure Signal A fire concurrently
+- D5: RESOURCE_SEMAPHORE waiters present OR server_memory_pct > 92%
+- D10 Signal A: sessions using >= 500MB in tempdb (sort/hash spill)
+- Both fire in the same detection window
+
+Why this is different from standard memory pressure:
+Standard memory runbook: check RESOURCE_SEMAPHORE, max server memory, memory clerks.
+This runbook: the memory pressure IS CAUSED by incorrect cardinality estimates
+producing wrong memory grants. Queries are granted less than ideal memory, spill
+to tempdb, and the spill I/O adds more load on an already pressured server.
+Increasing max server memory will not fix this. The root cause is wrong estimates.
+The fix is statistics or index — same as the cardinality runbook — but the memory
+and tempdb signals are both symptoms of the same underlying estimation error.
+
+Diagnostic query — queries with undershoot grants currently spilling:
+  SELECT
+      mg.session_id,
+      mg.requested_memory_kb  / 1024  AS requested_mb,
+      mg.granted_memory_kb    / 1024  AS granted_mb,
+      mg.ideal_memory_kb      / 1024  AS ideal_mb,
+      mg.used_memory_kb       / 1024  AS used_mb,
+      su.internal_objects_alloc_page_count * 8 / 1024  AS tempdb_spill_mb,
+      mg.dop,
+      mg.wait_time_ms,
+      DB_NAME(s.database_id)          AS database_name,
+      SUBSTRING(st.text,
+          (r.statement_start_offset/2)+1,
+          ((CASE r.statement_end_offset WHEN -1 THEN DATALENGTH(st.text)
+            ELSE r.statement_end_offset END - r.statement_start_offset)/2)+1
+      )                               AS current_statement
+  FROM sys.dm_exec_query_memory_grants mg
+  JOIN sys.dm_exec_sessions            s  ON mg.session_id = s.session_id
+  JOIN sys.dm_exec_requests            r  ON mg.session_id = r.session_id
+  JOIN sys.dm_db_session_space_usage   su ON mg.session_id = su.session_id
+  CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) st
+  WHERE su.internal_objects_alloc_page_count > 0   -- actively spilling to tempdb
+    AND mg.granted_memory_kb < mg.ideal_memory_kb  -- got less than ideal
+  ORDER BY tempdb_spill_mb DESC;
+
+Key columns to interpret:
+  ideal_memory_kb:   what SQL Server estimated it WOULD need (based on cardinality)
+  granted_memory_kb: what it actually received (capped by server memory constraints)
+  used_memory_kb:    what it has consumed so far
+  tempdb_spill_mb:   how much has already spilled to disk
+
+If granted_memory_kb << ideal_memory_kb: server is genuinely memory-constrained.
+  Consider increasing max server memory IF the ideal grant is reasonable.
+If ideal_memory_kb is wildly inflated (e.g. 50GB on a 32GB server): wrong cardinality.
+  The optimizer estimated too many rows → over-requested memory → got capped → spilled.
+  Fix is statistics update — not memory tuning.
+If ideal_memory_kb is reasonable but granted is low: server memory pressure.
+  This is the standard memory_pressure scenario — consult that runbook.
+
+Root cause: wrong cardinality estimate
+  Find the table with stale statistics:
+  SELECT OBJECT_NAME(s.object_id) AS table_name, s.name AS stats_name,
+         sp.last_updated, sp.rows, sp.modification_counter,
+         ROUND(100.0 * sp.modification_counter / NULLIF(sp.rows, 0), 1) AS mod_pct
+  FROM sys.stats s
+  CROSS APPLY sys.dm_db_stats_properties(s.object_id, s.stats_id) sp
+  JOIN sys.objects o ON s.object_id = o.object_id
+  WHERE o.type = 'U'
+    AND sp.modification_counter >= sp.rows * 0.10
+  ORDER BY mod_pct DESC;
+
+Fix sequence:
+1. Identify the spilling session and its current_statement from query above.
+2. Check if ideal_memory_kb is inflated (> 2x available server memory per query).
+   If yes → stale statistics. Update with FULLSCAN on the referenced table(s).
+3. UPDATE STATISTICS <table> WITH FULLSCAN;
+4. Allow the current session to complete (killing causes rollback overhead).
+5. On next execution the plan will recompile with correct cardinality.
+6. Verify tempdb spill and RESOURCE_SEMAPHORE waits reduce.
+7. Do NOT increase max server memory as the first response when ideal_mb is inflated.
+
+Escalation:
+- Multiple sessions spilling simultaneously with ideal_mb reasonable: true memory
+  shortage — increase max server memory or add RAM.
+- Spill persists after statistics update: check for implicit conversions (Signal F)
+  or missing index (Signal A) as secondary cardinality issue.
+"""},
+
+        # ── compound: cdc_io_bottleneck (CDC lag + I/O saturation concurrent) ──
+        {
+            "title": "CDC Log Scan Lag Caused by Storage I/O Saturation — Fix Storage First",
+            "issue_type": "cdc_log_pressure",
+            "content": """
+Signal fingerprint (multi-detector compound pattern):
+- issue_type = cdc_log_pressure (D7) AND io_saturation (D11) fire concurrently
+- D7: CDC scan STUCK_ACTIVE or log write latency > 5ms
+- D11: avg_write_stall_ms > 20ms on log files (type=1) specifically
+- Both fire in the same detection window
+
+Why this is different from standard CDC lag:
+Standard CDC runbook: tune sp_cdc_scan @maxtrans/@maxscans, check scan session state.
+This runbook: the CDC scan is slow because the underlying log file I/O is saturated.
+Tuning scan parameters (@maxtrans, @maxscans) will not help — those parameters control
+how much work is done per scan cycle, not how fast log reads execute.
+The storage bottleneck must be addressed first. Tuning CDC while storage is saturated
+will only cause more frequent scan cycles competing for the same constrained I/O.
+
+Diagnostic query — log file I/O stall for databases with CDC enabled:
+  SELECT
+      DB_NAME(fs.database_id)                             AS database_name,
+      mf.physical_name,
+      mf.name                                             AS logical_name,
+      fs.io_stall_write / NULLIF(fs.num_of_writes, 0)    AS avg_write_stall_ms,
+      fs.io_stall_read  / NULLIF(fs.num_of_reads,  0)    AS avg_read_stall_ms,
+      fs.num_of_writes,
+      fs.num_of_reads,
+      fs.size_on_disk_bytes / 1048576                     AS size_mb,
+      d.log_reuse_wait_desc
+  FROM sys.dm_io_virtual_file_stats(NULL, NULL)  fs
+  JOIN sys.master_files                          mf ON fs.database_id = mf.database_id
+                                                    AND fs.file_id     = mf.file_id
+  JOIN sys.databases                             d  ON fs.database_id = d.database_id
+  WHERE mf.type = 1             -- log files only (type=1, NOT file_id=2)
+    AND fs.database_id > 4      -- user databases only
+  ORDER BY avg_write_stall_ms DESC;
+
+Threshold interpretation:
+  avg_write_stall_ms < 2ms:   healthy log write latency
+  avg_write_stall_ms 2-5ms:   marginal — monitor
+  avg_write_stall_ms > 5ms:   D7 fires (CDC pressure threshold)
+  avg_write_stall_ms > 20ms:  D11 fires (I/O saturation threshold) — storage issue
+
+Check CDC scan performance alongside I/O:
+  SELECT session_id, start_time, end_time,
+         DATEDIFF(SECOND, start_time, ISNULL(end_time, GETDATE())) AS duration_sec,
+         scan_phase, command_count, tran_count,
+         CASE WHEN end_time IS NULL AND command_count = 0
+              AND DATEDIFF(MINUTE, start_time, GETDATE()) > 5
+              THEN 'STUCK_ACTIVE'
+              ELSE 'RUNNING'
+         END AS scan_status
+  FROM sys.dm_cdc_log_scan_sessions
+  ORDER BY start_time DESC;
+
+Confirming storage is the root cause (not CDC configuration):
+  If avg_write_stall_ms > 20ms AND command_count = 0 in dm_cdc_log_scan_sessions:
+  The scan is trying to read the log but I/O is not completing — storage bottleneck.
+  If avg_write_stall_ms < 5ms AND scan is stuck: CDC configuration issue.
+  Use the standard cdc_log_pressure runbook for that scenario.
+
+Fix sequence:
+1. Confirm avg_write_stall_ms > 20ms on log files from query above.
+2. Check if the bottleneck is specific to one database or all databases.
+   If all databases: shared storage (SAN/disk) saturation — infrastructure issue.
+   If one database: that database's log file may be on a different slow volume.
+3. For infrastructure storage saturation:
+   - Identify top I/O consumers: sys.dm_io_virtual_file_stats all files ordered by stall.
+   - Reduce non-essential I/O: defer index rebuilds, checkpoint less aggressively.
+   - Consider moving log file to a faster storage tier (requires downtime).
+4. Once storage stall drops below 5ms: then apply CDC tuning.
+   EXEC sys.sp_cdc_change_job @job_type='capture',
+        @maxtrans=1000, @maxscans=10, @continuous=1;
+5. Monitor dm_cdc_log_scan_sessions for scan recovery.
+
+Note: Do NOT sp_cdc_stop_job / sp_cdc_start_job while storage is saturated.
+This restarts the scan but does not help — it just adds job restart overhead
+to an already I/O-constrained system.
+
+Escalation:
+- avg_write_stall_ms > 50ms sustained: immediate infrastructure escalation.
+  Database writes are visibly degraded for all users on this server.
+- Log file autogrowth events in last 24 hours alongside high stall: the file is
+  also fragmented at the storage layer — defragmentation or file pre-growth needed.
+"""},
+
         # ════════════════════════════════════════════════════════════════════
         # POSTGRESQL RUNBOOKS
         # These use PostgreSQL system view names, wait event types, and
@@ -1095,6 +1508,109 @@ Escalation:
   Investigate replica server health urgently.
 """
         },
+
+        # ── compound: wal_bloat (WAL lag + table bloat concurrent) ────────────
+        {
+            "title": "WAL Replication Lag Driven by Table Bloat — VACUUM Before Tuning Replication",
+            "issue_type": "wal_replication",
+            "content": """
+Signal fingerprint (multi-detector compound pattern):
+- issue_type = wal_replication (D7 PostgreSQL) AND pg_table_bloat (D12) fire concurrently
+- D7: max_lag_bytes > 1GB or max_lag_seconds > 300
+- D12: dead_pct >= 20% on one or more tables with >= 50k rows and write activity
+- Both signals fire in the same detection window
+
+Why this is different from standard WAL replication lag:
+Standard WAL runbook: check inactive slots, synchronous replica configuration, network.
+This runbook: the WAL volume is elevated because heavily-written tables have accumulated
+dead tuples that autovacuum has not cleared. Each UPDATE generates a dead tuple. Each
+dead tuple eventually requires a visibility map update when vacuumed — generating more WAL.
+On high-churn tables, the combination of UPDATE WAL + visibility map WAL + hint bit WAL
+significantly exceeds the WAL volume of a correctly-vacuumed equivalent workload.
+Tuning replication parameters (wal_level, max_wal_senders, wal_keep_size) will not
+reduce WAL volume. Only VACUUM reduces it by clearing dead tuples and updating the VM.
+
+Diagnostic query — tables contributing most to WAL via dead tuple accumulation:
+  SELECT
+      schemaname,
+      relname                                               AS table_name,
+      n_dead_tup,
+      n_live_tup,
+      ROUND(100.0 * n_dead_tup
+            / NULLIF(n_dead_tup + n_live_tup, 0), 1)       AS dead_pct,
+      pg_size_pretty(pg_total_relation_size(relid))         AS total_size,
+      n_tup_upd + n_tup_del                                 AS write_activity,
+      last_autovacuum,
+      last_vacuum,
+      EXTRACT(EPOCH FROM (NOW() - COALESCE(last_autovacuum, last_vacuum)))
+          / 3600                                            AS hours_since_vacuum
+  FROM pg_stat_user_tables
+  WHERE n_dead_tup > 50000
+    AND n_live_tup > 0
+  ORDER BY n_dead_tup DESC
+  LIMIT 20;
+
+Check WAL generation rate vs replica lag correlation:
+  -- On primary: WAL position advance rate
+  SELECT pg_current_wal_lsn(),
+         pg_size_pretty(
+             pg_wal_lsn_diff(pg_current_wal_lsn(), '0/0')
+         ) AS total_wal_generated;
+
+  -- On replica (or via pg_stat_replication on primary):
+  SELECT client_addr, state, sent_lsn, write_lsn, replay_lsn,
+         pg_size_pretty(
+             pg_wal_lsn_diff(sent_lsn, replay_lsn)
+         ) AS replay_lag_bytes,
+         replay_lag
+  FROM pg_stat_replication;
+
+Confirming bloat is the WAL source (not just general write load):
+  If tables with dead_pct > 20% are also the tables with highest write_activity:
+  These are the WAL generators. Vacuuming them will reduce WAL volume.
+  If write_activity is low but dead_pct is high: autovacuum is simply not running.
+  Check autovacuum_enabled at table level:
+  SELECT relname, reloptions FROM pg_class
+  WHERE relname IN (<high_dead_tup_tables>);
+  Look for autovacuum_enabled=false in reloptions.
+
+Fix sequence:
+1. Run targeted VACUUM ANALYZE on the highest dead_tup tables immediately:
+   VACUUM ANALYZE <schema>.<table>;
+   -- Do NOT use VACUUM FULL — requires AccessExclusiveLock, blocks all reads/writes.
+   -- VACUUM FREEZE is for XID wraparound risk only, not for WAL reduction.
+
+2. For the highest-churn tables, increase autovacuum aggressiveness:
+   ALTER TABLE <table> SET (
+       autovacuum_vacuum_scale_factor = 0.01,  -- vacuum at 1% dead tuples
+       autovacuum_vacuum_cost_delay   = 2       -- ms delay between vacuum I/O bursts
+   );
+
+3. If autovacuum_enabled = false: re-enable it:
+   ALTER TABLE <table> RESET (autovacuum_enabled);
+   -- Or: ALTER TABLE <table> SET (autovacuum_enabled = true);
+
+4. Monitor WAL lag after VACUUM completes:
+   SELECT replay_lag FROM pg_stat_replication;
+   Lag should decrease within minutes of VACUUM completing on the largest tables.
+
+5. After WAL volume normalises, assess replication configuration only if lag persists:
+   - Network bandwidth between primary and replica.
+   - wal_keep_size / max_wal_size settings.
+   - Replica server I/O capacity.
+
+Warning: Do NOT increase wal_keep_size or max_wal_size as the first response.
+This keeps more WAL on disk but does not reduce the volume being generated.
+It only masks the symptom while the dead tuple accumulation continues.
+
+Escalation:
+- dead_pct > 50% on a table > 10GB: VACUUM will take significant time and I/O.
+  Schedule during low-traffic window. Monitor with pg_stat_progress_vacuum.
+- WAL lag does not reduce after VACUUM: true replication bottleneck.
+  Check replica server disk I/O and network throughput — use standard WAL runbook.
+- autovacuum_enabled = false on a high-churn table: immediate investigation.
+  Someone disabled autovacuum intentionally. Find out why before re-enabling.
+"""},
 
         # ── pg_memory_pressure (PostgreSQL D5 — memory pressure) ─────────────
         {
