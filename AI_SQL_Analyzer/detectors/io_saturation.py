@@ -167,7 +167,7 @@ def build_io_saturation_description(
                 parts.append(
                     f"{len(flagged)} data file(s) exceeding stall threshold "
                     f"(>{READ_STALL_MS_THRESHOLD}ms). "
-                    f"Worst: db='{worst.get('database_name', '?')}' "
+                    f"Worst: db='{worst.get('database_name') or worst.get('db_name', '?')}' "
                     f"read={worst.get('avg_read_stall_ms', 0) or 0:.0f}ms "
                     f"write={worst.get('avg_write_stall_ms', 0) or 0:.0f}ms avg per IO."
                 )
