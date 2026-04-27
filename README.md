@@ -82,20 +82,23 @@ The difference from every other SQL Server monitoring tool: they tell you *somet
                │                          │
                ▼                          ▼
 ┌──────────────────────┐    ┌─────────────────────────────────────┐
-│   SQL SERVER         │    │   DETECTION ENGINE                  │
-│                      │◄───│                                     │
-│  (read-only DMVs)    │    │  11 SQL Server Detectors (D1-D11)   │
-│  sys.dm_exec_*       │    │  13 PostgreSQL Detectors (D2-D13)   │
-│  ring buffers        │    │  Both engines share:                │
-│  job history         │    │  • Suppression layer                │
+│   MONITORED SOURCES  │    │   DETECTION ENGINE                  │
+│   (read-only)        │    │                                     │
+│                      │◄───│  --engine sqlserver (default)       │
+│  SQL SERVER          │    │    11 Detectors: D1–D11             │
+│  sys.dm_exec_*       │    │    VIEW SERVER STATE only           │
+│  ring buffers        │    │                                     │
+│  job history (msdb)  │    │  --engine postgresql                │
+│                      │    │    13 Detectors: D2–D13             │
+│  PostgreSQL          │    │    pg_monitor role only             │
+│  pg_stat_*           │    │                                     │
+│  pg_stat_statements  │    │  Both engines share:                │
+│  pg_class            │    │  • Suppression layer                │
 │                      │    │  • AI analysis pipeline             │
-│  Snapshot Tables:    │    │  • Alert quality (Phase 1/2)        │
-│  SnapshotBlocking    │    │  • pgvector runbook retrieval       │
-│  SnapshotDeadlocks   │    └─────────────┬───────────────────────┘
-│  SnapshotMemory      │                  │
-│  SnapshotCpu         │                  │
-│  SnapshotCdcLog      │                  │
-└──────────────────────┘                  │ issues[]
+│  Never written to.   │    │  • Alert quality (Phase 1/2)        │
+│  No schema changes.  │    │  • pgvector runbook retrieval       │
+└──────────────────────┘    └─────────────┬───────────────────────┘
+                                          │ issues[]
                                           ▼
                     ┌────────────────────────────────────────────┐
                     │   SUPPRESSION LAYER (Phase 1)              │
@@ -115,17 +118,21 @@ The difference from every other SQL Server monitoring tool: they tell you *somet
                     │  6. Build structured prompt (9 parts)      │
                     │  7. Call LLMClient (provider-agnostic)     │
                     │  8. Parse + validate JSON response         │
-                    │  9. Store to public.incidents (Neon PG)      │
+                    │  9. Store to public.incidents (Neon PG)    │
                     │ 10. Record to public.alert_quality (Neon PG)│
                     └─────────────┬──────────────────────────────┘
                                   │
                      ┌────────────┴──────────────┐
                      ▼                           ▼
-          ┌─────────────────┐        ┌──────────────────────┐
-          │  PostgreSQL     │        │  Console / notify.py │
-          │  (pgvector)     │        │  Slack / Email alert │
-          │  runbooks table │        └──────────────────────┘
-          └─────────────────┘
+          ┌─────────────────────┐    ┌──────────────────────┐
+          │  Neon PostgreSQL    │    │  Console / notify.py │
+          │  opsinsights_kb     │    │  Slack / Email alert │
+          │  • incidents        │    └──────────────────────┘
+          │  • alert_quality    │
+          │  • job_history      │
+          │  • runbooks         │
+          │  • snapshot_*       │
+          └─────────────────────┘
 ```
 
 **Three databases — distinct roles:**
