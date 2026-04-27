@@ -1,4 +1,4 @@
-# AI SQL Analyzer
+# AI SQL Sentinel — Autonomous Performance Intelligence for SQL Server & PostgreSQL
 ### Autonomous Performance Intelligence for SQL Server and PostgreSQL
 
 > **For the business overview and executive summary, see `AI_SQL_Analyzer_README_v3.docx`.**  
@@ -10,7 +10,7 @@
 
 Every team running SQL Server has experienced this: a job that normally takes four minutes has been running for forty. The on-call engineer logs in, runs queries manually, scrolls through wait stats, checks blocking chains, reads deadlock XML. Thirty minutes later they have a theory. Another twenty to confirm it. By the time a fix is in place, an hour is gone — and that was an easy one.
 
-**AI SQL Analyzer eliminates that investigation.** The moment a problem surfaces it collects the same evidence your best DBA would gather, reasons through it using a structured diagnostic framework, and produces a plain-English root-cause diagnosis with specific, executable SQL steps — automatically, unattended, on a schedule.
+**AI SQL Sentinel eliminates that investigation.** The moment a problem surfaces it collects the same evidence your best DBA would gather, reasons through it using a structured diagnostic framework, and produces a plain-English root-cause diagnosis with specific, executable SQL steps — automatically, unattended, on a schedule.
 
 The difference from every other SQL Server monitoring tool: they tell you *something is wrong*. This one tells you *why it is wrong and what to do about it*, grounded in evidence from your own server, not generic heuristics.
 
@@ -155,7 +155,7 @@ AI_SQL_Analyzer/                    ← project root
 ├── setup_knowledge_base.py         ← One-time: load runbooks into PostgreSQL
 ├── preflight_setup.py              ← Validates setup, applies schema migrations
 ├── notify.py                       ← Optional: Slack / email alerts
-├── run_tests.py                    ← Test runner (453 tests, no DB required)
+├── run_tests.py                    ← Test runner (477 tests, no DB required)
 ├── requirements.txt                ← Python dependencies
 ├── .env                            ← Credentials (never commit)
 ├── .gitignore
@@ -163,7 +163,7 @@ AI_SQL_Analyzer/                    ← project root
 │
 ├── docs/
 │   ├── CHANGES.md               ← Version history — what changed in each release and why
-│   ├── TESTING.md               ← Test suite guide — all 453 tests, how to run, what each covers
+│   ├── TESTING.md               ← Test suite guide — all 477 tests, how to run, what each covers
 │   └── LLM_PROMPT_STRUCTURE.md  ← Field-by-field annotation of what the AI receives
 │
 ├── database/sqlserver/             ← Idempotent migration scripts (run in order)
@@ -184,19 +184,19 @@ AI_SQL_Analyzer/                    ← project root
 │
 ├── tests/
 │   ├── test_long_running.py        ← 69 tests: every D8 scoring branch at boundary
-│   ├── test_detectors.py           ← 37 tests: D2/D4/D5/D6/D7 pattern detectors (D9/D10/D11 each have dedicated test files)
+│   ├── test_detectors.py           ← 65 tests: D2/D4/D5/D6/D7 pattern detectors (D9/D10/D11 each have dedicated test files)
 │   ├── test_suppression.py         ← 40 tests: all 4 suppression rules
 │   ├── test_detect_issues_helpers.py ← 27 tests: JSON parsing, AI validation, schema
 │   ├── test_sanitization.py        ← 25 tests: PII sanitisation contracts
-│   ├── test_preflight.py           ← 22 tests: environment validation, migrations
+│   ├── test_preflight.py           ← 28 tests: environment validation, migrations
 │   ├── test_quality_metrics.py     ← 29 tests: quality scorecard computation
 │   ├── test_correlation.py         ← 15 tests: time-overlap grouping, blocking window
 │   ├── test_retrieval.py           ← 12 tests: runbook retrieval, similarity threshold
 │   ├── test_query_intelligence.py  ← 47 tests: D9 Signals A–F, thresholds, cardinality, stale stats, implicit conversion
-│   ├── test_tempdb_pressure.py     ← 46 tests: D10 all four signals (A/B/C/D), file capacity, net growth
+│   ├── test_tempdb_pressure.py     ← 70 tests: D10 all four signals (A/B/C/D), file capacity, net growth
 │   ├── test_io_saturation.py       ← 30 tests: D11 read/write stall thresholds, PAGEIOLATCH
 │   ├── test_pg_maintenance.py      ← 46 tests: D12 table bloat + D13 vacuum lag + XID wraparound
-│   ├── test_integration_demo.py    ← 13 tests: end-to-end AI pipeline (skips without key)
+│   ├── test_integration_demo.py    ← 20 tests: end-to-end AI pipeline (skips without key)
 │   └── fixtures/
 │       └── demo_incidents.py       ← 7 synthetic incidents for --demo and integration tests
 │
@@ -1100,7 +1100,7 @@ python collect_snapshots.py                       # manual snapshot run
 python setup_knowledge_base.py --force            # rebuild runbook embeddings
 python preflight_setup.py --apply                 # apply pending migrations
 python preflight_setup.py --check-only            # validate without changing anything
-python run_tests.py                               # run all 289 unit tests
+python run_tests.py                               # run all 477 unit tests
 
 python -m AI_SQL_Analyzer.quality.feedback --list          # list recent alerts
 python -m AI_SQL_Analyzer.quality.feedback --incident-id 47 --result false_positive
@@ -1204,10 +1204,10 @@ Quick reference:
 ```bash
 # Run all tests — no database or API key required
 python run_tests.py
-# Expected: 453 tests, 0 failures
+# Expected: 477 tests, 0 failures
 ```
 
-453 tests across 14 test files covering all detectors, suppression rules, AI validation, sanitisation, preflight checks, quality metrics, runbook retrieval, and correlation logic. The 11 integration tests that make real API calls are automatically skipped unless `ANTHROPIC_API_KEY` is set (442 run without credentials).
+477 tests across 14 test files covering all detectors, suppression rules, AI validation, sanitisation, preflight checks, quality metrics, runbook retrieval, and correlation logic. The 11 integration tests that make real API calls are automatically skipped unless `ANTHROPIC_API_KEY` is set (466 run without credentials).
 
 See `docs/TESTING.md` for the full per-file breakdown, keyword filter usage, and guidance on adding tests for new detectors.
 
@@ -1379,6 +1379,6 @@ and table health (top 20 tables by dead tuple count — enables D12/D13 historic
 
 ---
 
-*453 tests · 11 SQL Server detectors · 13 PostgreSQL detectors · 25 runbooks · dual-engine · provider-agnostic AI · alert quality measured*  
+*477 tests · 11 SQL Server detectors · 13 PostgreSQL detectors · 25 runbooks · dual-engine · provider-agnostic AI · alert quality measured*  
 *Entry point: `python detect_issues.py --help`*  
 *Executive overview: `docs/AI_SQL_Analyzer_README.docx`*

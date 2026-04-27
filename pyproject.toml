@@ -21,13 +21,13 @@ build-backend = "setuptools.backends.legacy:build"
 
 [project]
 name            = "ai-sql-analyzer"
-version         = "3.1.0"
-description     = "Autonomous performance intelligence for SQL Server — AI-driven root-cause analysis for slow jobs, blocking, deadlocks, and resource pressure."
+version         = "3.9.0"
+description     = "Autonomous performance intelligence for SQL Server and PostgreSQL — AI-driven root-cause analysis for blocking, deadlocks, job slowdowns, resource pressure, tempdb, I/O saturation, query intelligence, table bloat, and vacuum lag."
 readme          = "README.md"
 license         = { file = "LICENSE" }
 requires-python = ">=3.10"
 
-keywords = ["sql-server", "performance", "monitoring", "ai", "llm", "dba"]
+keywords = ["sql-server", "postgresql", "performance", "monitoring", "ai", "llm", "dba", "root-cause-analysis"]
 
 classifiers = [
     "Development Status :: 4 - Beta",

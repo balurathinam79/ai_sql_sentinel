@@ -3,12 +3,12 @@
 ## Overview
 
 The test suite validates all pure-logic components of AI SQL Analyzer without
-requiring a live SQL Server, PostgreSQL, or Anthropic API key. All 453 tests
-are defined in the suite. 442 run without any credentials — the remaining 11
+requiring a live SQL Server, PostgreSQL, or Anthropic API key. All 477 tests
+are defined in the suite. 466 run without any credentials — the remaining 11
 are end-to-end integration tests in `test_integration_demo.py` decorated with
 `@unittest.skipUnless(ANTHROPIC_API_KEY, ...)` and skip automatically in CI
-environments where the key is not set. Both counts are correct: 453 total,
-442 without an API key.
+environments where the key is not set. Both counts are correct: 477 total,
+466 without an API key.
 
 ---
 
@@ -19,17 +19,17 @@ AI_SQL_Analyzer/               ← main project
 tests/
   __init__.py
   test_long_running.py         ← 69 tests: every D8 scoring branch at boundary
-  test_detectors.py            ← 37 tests: D2/D4/D5/D6/D7 pattern detectors
+  test_detectors.py            ← 65 tests: D2/D4/D5/D6/D7 pattern detectors
   test_suppression.py          ← 40 tests: all 4 suppression rules
   test_detect_issues_helpers.py ← 27 tests: JSON parsing, AI validation, register_issue
   test_sanitization.py         ← 25 tests: PII sanitisation contracts
-  test_preflight.py            ← 22 tests: env validation, migration list, data classes
+  test_preflight.py            ← 28 tests: env validation, migration list, data classes
   test_quality_metrics.py      ← 29 tests: quality scorecard computation
   test_correlation.py          ← 15 tests: time-overlap grouping, blocking window
   test_retrieval.py            ← 12 tests: runbook retrieval, similarity threshold
-  test_integration_demo.py     ← 13 tests: end-to-end AI pipeline (skips without key)
+  test_integration_demo.py     ← 20 tests: end-to-end AI pipeline (skips without key)
   test_query_intelligence.py    ← D9: Signals A/B/C threshold bugs, Signal D (index pressure), cardinality + small table suppression — 47 tests
-  test_tempdb_pressure.py       ← D10: all four signals (A/B/C/D) — spill, pagelatch, file capacity, net growth — 46 tests
+  test_tempdb_pressure.py       ← D10: all four signals (A/B/C/D) — spill, pagelatch, file capacity, net growth — 70 tests
   test_io_saturation.py         ← D11: file-stall + PAGEIOLATCH signals, exact threshold boundaries — 30 tests
   (pg_maintenance tests pending — D12/D13 test file not yet created)
   fixtures/
@@ -49,9 +49,9 @@ goes in the project root.
 ```bash
 # From the project root directory
 python run_tests.py
-# Expected: 453 tests, 0 failures
+# Expected: 477 tests, 0 failures
 # Note: 11 integration tests in test_integration_demo.py are skipped
-# automatically when ANTHROPIC_API_KEY is not set (442 run, 11 skipped).
+# automatically when ANTHROPIC_API_KEY is not set (466 run, 11 skipped).
 ```
 
 ### Run a specific test file
@@ -123,7 +123,7 @@ Every scoring branch in `_score_session()` at exact boundary values. Tests are i
 | `TestSeverityThresholds` | Exact boundary: score 3 = WARNING, score 5 = CRITICAL |
 | `TestRealisticScenarios` | SPID 72 (score=9), BACKUP blocking (score=3), memory starvation |
 
-### `test_detectors.py` — 37 tests
+### `test_detectors.py` — 65 tests
 
 All single-signal pattern functions for Detectors 2, 4, 5, 6, 7 — "should fire" AND "should NOT fire".
 Detectors 9, 10, and 11 each have their own dedicated test files because they have multiple
@@ -171,7 +171,7 @@ PII sanitisation contracts in `AI_SQL_Analyzer/ai/sanitization.py`.
 - Server context column allow-list
 - `MASK_DB_NAMES=true` hashing
 
-### `test_preflight.py` — 22 tests
+### `test_preflight.py` — 28 tests
 
 `preflight_setup.py` data structures, env var validation, migration safety.
 
@@ -265,7 +265,7 @@ Signal A tests cover both read-stall and write-stall thresholds independently, i
 |  | Description includes Signal D content; 3-arg backward compat unchanged |
 | `TestGracefulDegradation` | Connection failure; missing columns; Query Store absent |
 
-### `test_integration_demo.py` — 13 tests
+### `test_integration_demo.py` — 20 tests
 
 End-to-end pipeline tests against 7 demo fixtures.
 
