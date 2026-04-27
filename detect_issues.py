@@ -434,19 +434,25 @@ def get_query_intelligence_evidence() -> dict:
 def detect_query_intelligence_pattern(
     missing_idx_df, plan_instability_df, top_resource_df,
     index_pressure_df=None,   # Signal D — backward-compatible default
+    stale_stats_df=None,      # Signal E — backward-compatible default
+    implicit_convert_df=None, # Signal F — backward-compatible default
 ) -> bool:
-    """Proxy: True if any D9 signal crosses its threshold (A/B/C/D)."""
+    """Proxy: True if any D9 signal crosses its threshold (A/B/C/D/E/F)."""
     from AI_SQL_Analyzer.detectors.query_intelligence import detect_query_intelligence_pattern as _impl
-    return _impl(missing_idx_df, plan_instability_df, top_resource_df, index_pressure_df)
+    return _impl(missing_idx_df, plan_instability_df, top_resource_df,
+                 index_pressure_df, stale_stats_df, implicit_convert_df)
 
 
 def build_query_intelligence_description(
     missing_idx_df, plan_instability_df, top_resource_df,
     index_pressure_df=None,   # Signal D — backward-compatible default
+    stale_stats_df=None,      # Signal E — backward-compatible default
+    implicit_convert_df=None, # Signal F — backward-compatible default
 ) -> str:
-    """Proxy: build description string for register_issue() (Signals A/B/C/D)."""
+    """Proxy: build description string for register_issue() (Signals A/B/C/D/E/F)."""
     from AI_SQL_Analyzer.detectors.query_intelligence import build_query_intelligence_description as _impl
-    return _impl(missing_idx_df, plan_instability_df, top_resource_df, index_pressure_df)
+    return _impl(missing_idx_df, plan_instability_df, top_resource_df,
+                 index_pressure_df, stale_stats_df, implicit_convert_df)
 
 
 # ── Detector 10 proxies ───────────────────────────────────────────────────────
@@ -1395,23 +1401,33 @@ def _run_date_range(date_range_str: str, no_ai: bool = False) -> int:
         # Signal D (index_pressure) is collected inside get_query_intelligence_evidence()
         # and passed through so the AI receives the complete index strategy picture
         # in one incident: tables that need indexes AND tables burdened by unused ones.
-        qi_evidence  = get_query_intelligence_evidence()
-        qi_missing   = qi_evidence.get("missing_indexes",  pd.DataFrame())
-        qi_plans     = qi_evidence.get("plan_instability",  pd.DataFrame())
-        qi_top       = qi_evidence.get("top_resource",      pd.DataFrame())
-        qi_idx_press = qi_evidence.get("index_pressure",    pd.DataFrame())  # Signal D
-        if detect_query_intelligence_pattern(qi_missing, qi_plans, qi_top, qi_idx_press):
+        # Signal E (stale_stats) and Signal F (implicit_conversions) added in v3.9.0.
+        qi_evidence      = get_query_intelligence_evidence()
+        qi_missing       = qi_evidence.get("missing_indexes",     pd.DataFrame())
+        qi_plans         = qi_evidence.get("plan_instability",    pd.DataFrame())
+        qi_top           = qi_evidence.get("top_resource",        pd.DataFrame())
+        qi_idx_press     = qi_evidence.get("index_pressure",      pd.DataFrame())  # Signal D
+        qi_stale_stats   = qi_evidence.get("stale_stats",         pd.DataFrame())  # Signal E
+        qi_implicit_conv = qi_evidence.get("implicit_conversions", pd.DataFrame()) # Signal F
+        if detect_query_intelligence_pattern(
+            qi_missing, qi_plans, qi_top, qi_idx_press,
+            qi_stale_stats, qi_implicit_conv,
+        ):
             qi_desc = build_query_intelligence_description(
-                qi_missing, qi_plans, qi_top, qi_idx_press
+                qi_missing, qi_plans, qi_top, qi_idx_press,
+                qi_stale_stats, qi_implicit_conv,
             )
             qi_combined = pd.concat(
-                [df for df in [qi_missing, qi_plans, qi_top, qi_idx_press] if len(df) > 0],
+                [df for df in [qi_missing, qi_plans, qi_top, qi_idx_press,
+                                qi_stale_stats, qi_implicit_conv] if len(df) > 0],
                 ignore_index=True,
             )
             qi_combined.attrs["missing_index_count"]    = len(qi_missing)
             qi_combined.attrs["plan_instability_count"] = len(qi_plans)
             qi_combined.attrs["top_resource_count"]     = len(qi_top)
-            qi_combined.attrs["index_pressure_count"]   = len(qi_idx_press)  # Signal D
+            qi_combined.attrs["index_pressure_count"]   = len(qi_idx_press)   # Signal D
+            qi_combined.attrs["stale_stats_count"]      = len(qi_stale_stats)  # Signal E
+            qi_combined.attrs["implicit_convert_count"] = len(qi_implicit_conv) # Signal F
             register_issue(
                 issues=issues,
                 issue_type="query_intelligence",
@@ -1715,27 +1731,20 @@ def _run_postgresql_detection(ctx, no_ai: bool = False) -> int:
     # D9 — Query intelligence (pg_stat_statements + scored unused indexes)
     # unused_indexes key now returns scored candidates from index_pressure.py
     # (replaces shallow idx_scan=0 query that produced noise on every server).
+    # stale_statistics (Signal E) passed directly to detect and build functions
+    # so it correctly triggers the detector when it is the only signal firing.
     qi_evidence  = get_pg_query_intelligence_evidence(ctx)
     missing_idx  = qi_evidence.get("missing_indexes",  pd.DataFrame())
     plan_inst    = qi_evidence.get("plan_instability",  pd.DataFrame())
     top_res      = qi_evidence.get("top_resource",      pd.DataFrame())
     idx_press    = qi_evidence.get("unused_indexes",    pd.DataFrame())  # Signal D
     stale_stat   = qi_evidence.get("stale_statistics",  pd.DataFrame())  # Signal E
-    if detect_query_intelligence_pattern(missing_idx, plan_inst, top_res, idx_press):
+    if detect_query_intelligence_pattern(missing_idx, plan_inst, top_res, idx_press,
+                                         stale_stat):
         qi_pg_desc = build_query_intelligence_description(
-            missing_idx, plan_inst, top_res, idx_press
+            missing_idx, plan_inst, top_res, idx_press,
+            stale_stat,
         )
-        if stale_stat is not None and len(stale_stat) > 0:
-            top_stale = stale_stat.iloc[0]
-            tname = top_stale.get("table_name", "?")
-            mpct  = top_stale.get("mod_pct_since_analyze", 0)
-            hrs   = top_stale.get("hours_since_analyze", 0)
-            qi_pg_desc += (
-                f" | {len(stale_stat)} table(s) with stale statistics. "
-                f"Worst: table='{tname}' "
-                f"mod_pct={mpct:.1f}% hours_since_analyze={hrs:.0f}h. "
-                f"Run ANALYZE to refresh planner estimates."
-            )
         qi_pg_combined = pd.concat(
             [df for df in [missing_idx, plan_inst, top_res, idx_press, stale_stat]
              if df is not None and len(df) > 0],
