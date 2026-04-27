@@ -1,4 +1,4 @@
-# AI SQL Analyzer
+# AI SQL Sentinel — Autonomous Performance Intelligence for SQL Server & PostgreSQL
 ### Autonomous Performance Intelligence for SQL Server and PostgreSQL
 
 > **For the business overview and executive summary, see `AI_SQL_Analyzer_README_v3.docx`.**  
@@ -10,7 +10,7 @@
 
 Every team running SQL Server has experienced this: a job that normally takes four minutes has been running for forty. The on-call engineer logs in, runs queries manually, scrolls through wait stats, checks blocking chains, reads deadlock XML. Thirty minutes later they have a theory. Another twenty to confirm it. By the time a fix is in place, an hour is gone — and that was an easy one.
 
-**AI SQL Analyzer eliminates that investigation.** The moment a problem surfaces it collects the same evidence your best DBA would gather, reasons through it using a structured diagnostic framework, and produces a plain-English root-cause diagnosis with specific, executable SQL steps — automatically, unattended, on a schedule.
+**AI SQL Sentinel eliminates that investigation.** The moment a problem surfaces it collects the same evidence your best DBA would gather, reasons through it using a structured diagnostic framework, and produces a plain-English root-cause diagnosis with specific, executable SQL steps — automatically, unattended, on a schedule.
 
 The difference from every other SQL Server monitoring tool: they tell you *something is wrong*. This one tells you *why it is wrong and what to do about it*, grounded in evidence from your own server, not generic heuristics.
 
