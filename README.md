@@ -1,5 +1,5 @@
 # AI SQL Analyzer
-### Autonomous Performance Intelligence for SQL Server
+### Autonomous Performance Intelligence for SQL Server and PostgreSQL
 
 > **For the business overview and executive summary, see `AI_SQL_Analyzer_README_v3.docx`.**  
 > This document is the complete technical reference for engineers, DBAs, and everyone on the team who builds, operates, or maintains this system.

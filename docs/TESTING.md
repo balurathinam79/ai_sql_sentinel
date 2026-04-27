@@ -4,8 +4,11 @@
 
 The test suite validates all pure-logic components of AI SQL Analyzer without
 requiring a live SQL Server, PostgreSQL, or Anthropic API key. All 453 tests
-run using Python's built-in `unittest` library — no external test framework
-needs to be installed.
+are defined in the suite. 442 run without any credentials — the remaining 11
+are end-to-end integration tests in `test_integration_demo.py` decorated with
+`@unittest.skipUnless(ANTHROPIC_API_KEY, ...)` and skip automatically in CI
+environments where the key is not set. Both counts are correct: 453 total,
+442 without an API key.
 
 ---
 
@@ -47,6 +50,8 @@ goes in the project root.
 # From the project root directory
 python run_tests.py
 # Expected: 453 tests, 0 failures
+# Note: 11 integration tests in test_integration_demo.py are skipped
+# automatically when ANTHROPIC_API_KEY is not set (442 run, 11 skipped).
 ```
 
 ### Run a specific test file

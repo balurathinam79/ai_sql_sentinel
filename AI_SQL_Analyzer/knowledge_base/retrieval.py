@@ -16,6 +16,7 @@ def retrieve_relevant_runbooks(
     min_similarity: float = 0.40,
     issue_type_to_runbook_type: dict | None = None,
     connect_postgres_fn=None,
+    min_similarity_overrides: dict | None = None,
 ) -> list[dict[str, Any]]:
     """
     Vector-search the runbooks table using pgvector cosine similarity.
@@ -27,11 +28,29 @@ def retrieve_relevant_runbooks(
     min_similarity threshold: runbooks below 0.40 similarity are noise — they
     actively mislead diagnosis. Better to get zero runbooks than a wrong one.
 
+    min_similarity_overrides: optional dict mapping issue_type -> float.
+    When the alert_quality feedback loop identifies a detector with a high
+    false-positive rate, the caller passes a raised threshold for that
+    issue_type so only stronger runbook matches reach the AI.
+    Example: {"blocking": 0.55} raises the floor from 0.40 to 0.55 for
+    blocking incidents. Overrides only raise the threshold — they never lower
+    it below the default, and they do not suppress the detector itself.
+
     Returns: [{title, content, similarity}, ...]
     Falls back to [] gracefully if Postgres/pgvector is unavailable.
     """
     if not issue_description or not issue_description.strip():
         return []
+
+    # Apply per-issue_type similarity override if provided.
+    # Only raise the threshold — never lower it below the caller-supplied default.
+    effective_min_similarity = min_similarity
+    if (min_similarity_overrides
+            and issue_type
+            and issue_type in min_similarity_overrides):
+        override = float(min_similarity_overrides[issue_type])
+        # Clamp to [default, 1.0]: overrides must not undo noise-rejection.
+        effective_min_similarity = min(max(override, min_similarity), 1.0)
 
     # Map detector issue_type to the runbook taxonomy.
     # The mapping value may be a single string or a list of strings.
@@ -65,7 +84,7 @@ def retrieve_relevant_runbooks(
         # pgvector HNSW index requires ORDER BY <distance_op> directly.
         # We filter by distance threshold before ordering, then compute
         # similarity in the projection for the caller.
-        distance_threshold = 1.0 - float(min_similarity)
+        distance_threshold = 1.0 - float(effective_min_similarity)
 
         if runbook_types is None:
             # No type filter — search across all runbooks
