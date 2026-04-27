@@ -256,14 +256,20 @@ def get_query_intelligence_evidence(db_password: str) -> dict[str, pd.DataFrame]
             migs.last_user_seek,
             migs.last_user_scan,
             p.row_count                                        AS table_row_count,
-            -- Cardinality: max density across stats for equality/inequality columns.
-            -- density = rows_sampled / range_rows.
-            -- High density (>= 0.10) means <= 10 distinct values per 100 rows.
-            -- e.g. 0.50 = only 2 distinct values (boolean/flag); 0.01 = 100 distinct.
+            -- Cardinality: avg rows per histogram step for equality/inequality columns.
+            -- rows / steps = avg rows per histogram bucket.
+            -- A LOW value (many steps, few rows each) = high cardinality = selective.
+            -- A HIGH value (few steps, many rows each) = low cardinality = not selective.
+            -- Threshold: avg_rows_per_step > 10 indicates <= ~10 distinct values per
+            -- 100 rows — low cardinality like status/boolean/gender flags.
+            -- Uses only documented sys.dm_db_stats_properties columns:
+            --   rows (bigint), steps (smallint), modification_counter (bigint)
+            -- NOTE: density_vector_rows_sampled does NOT exist in this DMV.
             CAST(
                 ISNULL(
-                    (SELECT MAX(sp.density_vector_rows_sampled * 1.0
-                                / NULLIF(sp.rows_sampled, 0))
+                    (SELECT MAX(
+                         sp.rows * 1.0 / NULLIF(sp.steps, 0)
+                     )
                      FROM sys.stats s
                      JOIN sys.stats_columns sc ON s.object_id = sc.object_id
                                                AND s.stats_id = sc.stats_id
@@ -277,11 +283,12 @@ def get_query_intelligence_evidence(db_password: str) -> dict[str, pd.DataFrame]
                        )
                     ), 0.0
                 )
-            AS DECIMAL(10,6))                                  AS max_col_density,
+            AS DECIMAL(10,2))                                  AS avg_rows_per_step,
             CASE
                 WHEN ISNULL(
-                    (SELECT MAX(sp.density_vector_rows_sampled * 1.0
-                                / NULLIF(sp.rows_sampled, 0))
+                    (SELECT MAX(
+                         sp.rows * 1.0 / NULLIF(sp.steps, 0)
+                     )
                      FROM sys.stats s
                      JOIN sys.stats_columns sc ON s.object_id = sc.object_id
                                                AND s.stats_id = sc.stats_id
@@ -294,7 +301,7 @@ def get_query_intelligence_evidence(db_password: str) -> dict[str, pd.DataFrame]
                                OR CHARINDEX(c.name, ISNULL(mid.inequality_columns, '')) > 0)
                        )
                     ), 0.0
-                ) >= 0.10
+                ) > 10.0
                 THEN 'YES — low cardinality column detected. Index may be ignored by optimizer.'
                 ELSE 'no'
             END                                                AS cardinality_warning

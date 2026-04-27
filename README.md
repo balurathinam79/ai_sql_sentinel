@@ -1,4 +1,3 @@
-<<<<<<< HEAD
 # AI SQL Analyzer
 ### Autonomous Performance Intelligence for SQL Server
 
@@ -149,7 +148,7 @@ AI_SQL_Analyzer/                    ← project root
 ├── setup_knowledge_base.py         ← One-time: load runbooks into PostgreSQL
 ├── preflight_setup.py              ← Validates setup, applies schema migrations
 ├── notify.py                       ← Optional: Slack / email alerts
-├── run_tests.py                    ← Test runner (432 tests, no DB required)
+├── run_tests.py                    ← Test runner (453 tests, no DB required)
 ├── requirements.txt                ← Python dependencies
 ├── .env                            ← Credentials (never commit)
 ├── .gitignore
@@ -378,10 +377,13 @@ DETECTOR PHASE (11 detectors run sequentially)
       ├─ Live AND historical mode (plan cache + missing index DMVs accumulate since restart;
       │   Query Store history is fully durable)
       ├─ Signal A — Missing indexes:
-      │   sys.dm_db_missing_index_details + _group_stats + _groups
+      │   sys.dm_db_missing_index_details + _group_stats + _groups + sys.partitions (row count)
+      │   + sys.stats + sys.dm_db_stats_properties (cardinality: avg_rows_per_step)
       │   Impact score = seeks × avg_cost × avg_improvement / 100
-      │   Threshold: impact_score ≥ 1,000,000 — structural and recurring
-      │   Returns: table, equality/inequality/include columns, impact score, query sample
+      │   Threshold: impact_score ≥ 100,000 AND table_row_count ≥ 1,000
+      │   cardinality_warning fired when avg_rows_per_step > 10 (low selectivity)
+      │   Returns: table, equality/inequality/include columns, impact score,
+      │            table_row_count, avg_rows_per_step, cardinality_warning
       ├─ Signal B — Plan instability (requires Query Store):
       │   sys.query_store_query + _plan + _runtime_stats (last 7 days)
       │   Threshold: ≥3 distinct plans AND worst/best avg_duration ratio ≥ 10×
@@ -392,10 +394,24 @@ DETECTOR PHASE (11 detectors run sequentially)
       │   sys.dm_exec_query_stats + sys.dm_exec_sql_text (last 24h, ≥5 executions)
       │   Returns: top 10 by total_logical_reads — avg reads/cpu/elapsed per execution
       │   Excludes sys.* queries, cursor fetch overhead, system database queries
+      ├─ Signal D — Unused high-cost indexes (index_pressure.py scoring engine):
+      │   sys.dm_db_index_usage_stats + sys.dm_db_index_physical_stats + sys.indexes
+      │   Threshold: table ≥ 100k rows, index ≥ 100MB, writes ≥ 50k, zero reads,
+      │   confidence score ≥ 60/100 (additive scoring model)
+      ├─ Signal E — Stale statistics:
+      │   sys.stats CROSS APPLY sys.dm_db_stats_properties
+      │   Threshold: modification_counter ≥ 10% of rows AND hours_since_update > 24h
+      │   AND table ≥ 10,000 rows
+      │   Permission note: requires SELECT on statistics columns or db_owner/db_ddladmin
+      ├─ Signal F — Implicit type conversion warnings:
+      │   sys.query_store_plan XML — TRY_CAST to XML, .exist() guard, .value() extract
+      │   Fires when PlanAffectingConvert present AND executions ≥ 10 (last 7 days)
+      │   Graceful: if Query Store not enabled → empty DataFrame, prints info message
       ├─ True if ANY signal has rows
       └─ register_issue(issues, "query_intelligence", resource_df=qi_combined)
           qi_combined.attrs carries missing_index_count, plan_instability_count,
-          top_resource_count so the AI prompt can render each signal section separately
+          top_resource_count, index_pressure_count, stale_stats_count,
+          implicit_convert_count so the AI prompt renders each signal section separately
   │
   ├─ DETECTOR 10 — get_tempdb_pressure_evidence()        [detectors/tempdb_pressure.py]
   │   ├─ Live-only — tempdb state is ephemeral (same pattern as D8)
@@ -477,7 +493,7 @@ STORAGE PHASE
 | 6 | CPU Saturation | Avg SQL CPU > 80% or max > 95% (≥5 samples) | `RING_BUFFER_SCHEDULER_MONITOR` | `CPU_PRESSURE` |
 | 7 | CDC Log Pressure | Stuck CDC scan or log write latency > 5ms | `sys.dm_cdc_log_scan_sessions` + `sys.dm_io_virtual_file_stats` | `CDC_LOG_SCAN` |
 | 8 | Long-Running Execution | Active session ≥ 30 min with severity score ≥ 3 | `sys.dm_exec_requests` + `sys.dm_exec_sessions` | `LONG_RUNNING_EXECUTION` |
-| 9 | Query Intelligence | High-impact missing index (impact score ≥ 100k, correct formula), OR plan instability (≥3 plans, ≥10× variance), OR high-read queries (>50k avg reads/exec) | `sys.dm_db_missing_index_*` + `sys.dm_exec_query_stats` + `sys.query_store_*` | `QUERY_INTELLIGENCE` |
+| 9 | Query Intelligence | Signal A: missing index (impact ≥ 100k, row count ≥ 1k, cardinality check via avg_rows_per_step), OR Signal B: plan instability (≥3 plans, ≥10× variance), OR Signal C: high-read queries (>50k avg reads/exec), OR Signal D: unused high-cost indexes on write-heavy tables, OR Signal E: stale statistics (mod_pct ≥ 10% AND >24h), OR Signal F: implicit type conversion in Query Store plan XML | `sys.dm_db_missing_index_*` + `sys.partitions` + `sys.stats` + `sys.dm_db_stats_properties` + `sys.dm_exec_query_stats` + `sys.query_store_*` (plan XML for Signal F) | `QUERY_INTELLIGENCE` |
 | 10 | tempdb Pressure | Session ≥ 500MB spill (Signal A), OR version store ≥ 10GB (Signal A), OR ≥ 3 PAGELATCH waiters on alloc pages (Signal B), OR any data file ≥ 85% used (Signal C), OR session holding ≥ 100MB net (Signal D) | `sys.dm_db_session_space_usage` + `sys.dm_tran_version_store_space_usage` + `sys.dm_exec_requests` + `sys.dm_db_file_space_usage` + `tempdb.sys.database_files` | `TEMPDB_PRESSURE` |
 | 11 | Storage I/O Saturation | Data file read or write stall > 20ms avg per IO, OR ≥ 5 PAGEIOLATCH_EX/SH waiters on user database data pages | `sys.dm_io_virtual_file_stats` + `sys.dm_exec_requests` | `IO_SATURATION` |
 | 12 | Table Bloat (PostgreSQL) | dead_pct ≥ 20% AND table ≥ 50k rows AND ≥ 50MB AND ≥ 10k writes — MVCC dead tuple accumulation | `pg_stat_user_tables.n_dead_tup` | `TABLE_BLOAT` |
@@ -508,9 +524,9 @@ A session running for 90 minutes alone scores 3 (WARNING). A backup running for 
 
 **Key diagnostic rule:** `cpu_time << elapsed_time` with no blocking = memory starvation (D5). `cpu_time ≈ elapsed_time` = genuinely doing work (D6 or query tuning). This distinction is baked into the AI prompt's diagnostic rules.
 
-### Detector 9 — Query Intelligence: three signals (v3.3.1 — bug fixes applied)
+### Detector 9 — Query Intelligence: six signals (v3.9.0)
 
-Detector 9 answers a different question from the other eight: not "what is failing right now" but "what structural problems are causing these failures to recur."
+Detector 9 answers a different question from the other detectors: not "what is failing right now" but "what structural problems are causing these failures to recur."
 
 **Bugs fixed in v3.3.1:**
 - Signal A: removed erroneous LEFT JOIN to `sys.dm_exec_cached_plans` (no link predicate — near-Cartesian product on busy servers)
@@ -518,7 +534,13 @@ Detector 9 answers a different question from the other eight: not "what is faili
 - Signal B: inner subquery now aggregates `query_store_runtime_stats` per `plan_id` for the 7-day window before computing cross-plan variance, preventing stale intervals from inflating the ratio.
 - Signal C: replaced `SELECT TOP (?)` (invalid T-SQL) with `SELECT TOP 10` (literal). Added `WHERE avg_logical_reads > HIGH_AVG_READS` so Signal C only fires on genuinely expensive queries, not on every healthy server with any plan cache entries.
 
-If Query Store is not enabled, Signal B returns empty — D9 still fires on Signal A or C alone.
+**Added in v3.9.0:**
+- Signal A: `sys.partitions` join suppresses tables < 1,000 rows. `sys.dm_db_stats_properties` adds `avg_rows_per_step` cardinality proxy — when > 10, column has low selectivity and `cardinality_warning` fires to prevent useless index recommendations.
+- Signal D: index pressure — unused high-cost indexes on write-heavy tables (delegated to `index_pressure.py` scoring engine with additive confidence model)
+- Signal E: stale statistics — `modification_counter ≥ 10%` of rows AND not updated in 24h AND table ≥ 10,000 rows. Stale stats cause wrong cardinality → wrong join order → wrong memory grants.
+- Signal F: implicit type conversion — `sys.query_store_plan` XML parsed for `PlanAffectingConvert` warnings using TRY_CAST + .exist() guard + .value() extract. These force full table scans and cannot be fixed by adding an index.
+
+If Query Store is not enabled, Signals B and F return empty — D9 still fires on Signals A, C, D, or E alone.
 
 ### Detector 10 — tempdb Pressure: four signals
 
@@ -555,29 +577,6 @@ Detector 11 fires when the underlying storage for SQL Server data files is satur
 - Live confirmation that storage pressure is active right now, not just historically
 
 **What it does not duplicate:** D7 (log files under CDC pressure) vs D11 (data files, all databases). D10 (PAGELATCH on tempdb alloc pages `2:*`) vs D11 (PAGEIOLATCH on user data pages, `database_id > 4`). D11 is live-only.
-
-### Detector 9 — Query Intelligence: three signals
-
-Detector 9 answers a different question from the other eight: not "what is failing right now" but "what structural problems are causing these failures to recur."
-
-**Signal A — High-impact missing indexes**
-SQL Server records every query where the optimizer wanted an index that did not exist, including an estimated impact score (seeks × avg_cost × avg_improvement / 100). The threshold of 1,000,000 represents roughly 50,000 seeks at moderate cost — structural and recurring, not a one-off. The AI receives the table name, equality/inequality/include columns, impact score, and a sample of the query text so it can reason about whether the index is worth adding or whether the query should be rewritten instead. Every index adds write-amplification cost — this is why the DBA judgment call, not an automatic action, is the right outcome.
-
-**Signal B — Plan instability (Query Store required)**
-A query with 3+ distinct execution plans in the last 7 days where the worst plan is 10× slower than the best indicates parameter sniffing, stale statistics, or ad-hoc plan storms. Two plans for the same query is normal; three or more means the optimizer cannot settle on a stable strategy.
-
-**Signal C — Top resource consumers**
-The top 10 queries by total logical reads in the last 24 hours from `sys.dm_exec_query_stats`, regardless of which job or application submitted them. These are queries that consume the most I/O but may never appear in a slow-job alert because each individual run is fast — the volume is the problem.
-
-**What it does not duplicate:**
-
-| Existing detector | What it covers | Why D9 is different |
-|---|---|---|
-| D1, D3 (job slowdown/trending) | Job duration vs baseline | D9 is query-level, not job-level |
-| D2 (blocking) | Active lock contention right now | D9 looks at historical query cost |
-| D8 (long-running) | A session running too long right now | D9 identifies WHY sessions run long repeatedly |
-
-If Query Store is not enabled, Signal B returns empty — D9 still fires on Signal A or C alone.
 
 ### Time-bounded blocking: why it matters
 
@@ -861,13 +860,16 @@ python setup_knowledge_base.py --force   # drop and rebuild
 
 Embeds each runbook using `all-MiniLM-L6-v2` (384 dimensions, ~90MB download on first run). Retrieval uses pgvector cosine similarity. Minimum similarity threshold: **0.40** — if no runbook scores above this, no runbook is sent to the AI. A wrong runbook is worse than no runbook.
 
-### Runbook categories (22 issue types — 14 SQL Server, 8 PostgreSQL)
+### Runbook categories (25 runbooks — 17 SQL Server, 8 PostgreSQL)
 
 | issue_type | Runbook title |
 |---|---|
 | `job_performance` | SQL Agent Job Slowdown — Triage and Resolution |
 | `blocking` | Blocking and Lock Contention — Active Session Triage |
 | `data_loading_contention` | Reports Slow During Fact Table Refresh — ETL/Read Contention |
+| `query_performance` | Query Intelligence — Missing Index Signal A: Cardinality and Small Table Rules |
+| `query_performance` | Query Intelligence — Signal E: Stale Statistics Causing Plan Regressions |
+| `query_performance` | Query Intelligence — Signal F: Implicit Type Conversion Blocking Index Seeks |
 | `query_performance` | Query Plan Regression — Plan ID Changed, Duration Spiked |
 | `query_performance` | Parameter Sniffing — Multiple Plan Variants |
 | `query_performance` | Batch Validation Slows with Historical Data Growth |
@@ -1352,9 +1354,6 @@ and table health (top 20 tables by dead tuple count — enables D12/D13 historic
 
 ---
 
-*432 tests · 13 SQL Server detectors · 13 PostgreSQL detectors · 22 runbooks · dual-engine · provider-agnostic AI · alert quality measured*  
+*453 tests · 11 SQL Server detectors · 13 PostgreSQL detectors · 25 runbooks · dual-engine · provider-agnostic AI · alert quality measured*  
 *Entry point: `python detect_issues.py --help`*  
 *Executive overview: `docs/AI_SQL_Analyzer_README.docx`*
-=======
-# balur
->>>>>>> 50113d82536db9e0d02b243d35e51e4692ab8c09

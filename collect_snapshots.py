@@ -27,6 +27,18 @@ Detector 8 — Long-Running Execution — is intentionally NOT snapshotted here.
   get_long_running_execution_evidence() handles historical mode by returning
   an empty DataFrame silently — the same pattern used by get_cross_database_pressure().
 
+Detectors 9, 10, 11 — also NOT snapshotted here (by design, not by omission):
+  D9  (Query Intelligence): sys.dm_db_missing_index_* and sys.dm_exec_query_stats
+      accumulate since last SQL Server restart. sys.query_store_* is durable.
+      Historical --date mode reads them directly — no snapshot needed.
+  D10 (tempdb Pressure): sys.dm_db_session_space_usage, sys.dm_db_file_space_usage,
+      and sys.dm_tran_version_store_space_usage are ephemeral (current state only).
+      A 5-minute-old snapshot cannot reconstruct what tempdb looked like at incident
+      time. D10 is live-only by design — same reasoning as D8.
+  D11 (I/O Saturation): sys.dm_io_virtual_file_stats accumulates since last restart.
+      A point-in-time snapshot reflects only the average at that moment, not the
+      incident window. Live-only is more accurate for post-incident investigation.
+
 Engine guard:
   All collectors check that the target engine is SQL Server before running.
   The CDC collector additionally checks that at least one database has CDC
