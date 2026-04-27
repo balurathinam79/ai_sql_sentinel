@@ -185,6 +185,10 @@ AI_SQL_Analyzer/                    ← project root
 │   ├── test_quality_metrics.py     ← 29 tests: quality scorecard computation
 │   ├── test_correlation.py         ← 15 tests: time-overlap grouping, blocking window
 │   ├── test_retrieval.py           ← 12 tests: runbook retrieval, similarity threshold
+│   ├── test_query_intelligence.py  ← 47 tests: D9 Signals A–F, thresholds, cardinality, stale stats, implicit conversion
+│   ├── test_tempdb_pressure.py     ← 46 tests: D10 all four signals (A/B/C/D), file capacity, net growth
+│   ├── test_io_saturation.py       ← 30 tests: D11 read/write stall thresholds, PAGEIOLATCH
+│   ├── test_pg_maintenance.py      ← 46 tests: D12 table bloat + D13 vacuum lag + XID wraparound
 │   ├── test_integration_demo.py    ← 13 tests: end-to-end AI pipeline (skips without key)
 │   └── fixtures/
 │       └── demo_incidents.py       ← 7 synthetic incidents for --demo and integration tests
@@ -208,7 +212,7 @@ AI_SQL_Analyzer/                    ← project root
     │   ├── resources.py            ← detect_memory/cpu_pressure_pattern() — D5 & D6
     │   ├── cdc.py                  ← detect_cdc_log_pressure_pattern() — D7
     │   ├── long_running.py         ← detect_long_running_execution_pattern(), _score_session() — D8
-    │   ├── query_intelligence.py   ← D9 orchestrator: Signals A/B/C/D/E (missing idx, plan instability, high-read, index pressure, stale stats)
+    │   ├── query_intelligence.py   ← D9 orchestrator: Signals A/B/C/D/E/F (missing idx, plan instability, high-read, index pressure, stale stats, implicit conversion)
     │   ├── index_pressure.py       ← D9 Signal D scoring engine — unused high-cost indexes on write-heavy tables
     │   ├── tempdb_pressure.py      ← get_tempdb_pressure_evidence(), detect_tempdb_pressure_pattern() — D10
     │   ├── io_saturation.py        ← get_io_saturation_evidence(), detect_io_saturation_pattern() — D11
@@ -709,11 +713,21 @@ API_CALL OK | provider=anthropic | model=claude-sonnet-4-20250514
    the blocker's database, not the current job's database
 
 7. RESOURCE PRESSURE EVIDENCE  (type-specific format per detector)
-   deadlock: event timestamps, SPID pairs, contested object, truncated queries
-   memory:   server RAM%, sessions waiting, requested/granted KB
-   cpu:      avg/max CPU%, high-CPU sessions with wait type
-   cdc:      stuck scan sessions, log I/O latency, fix path
-   long_running: pre-scored rows with severity_score + reason_flags
+   deadlock:          event timestamps, SPID pairs, contested object, truncated queries
+   memory:            server RAM%, sessions waiting, requested/granted KB
+   cpu:               avg/max CPU%, high-CPU sessions with wait type, CXPACKET parallelism check
+   cdc:               stuck scan sessions, log I/O latency, fix path
+   long_running:      pre-scored rows with severity_score + reason_flags
+   query_intelligence: Signal A (missing index + cardinality_warning + table_row_count),
+                       Signal B (plan instability, variance ratio),
+                       Signal C (top resource queries by logical reads),
+                       Signal D (unused high-cost indexes, confidence score),
+                       Signal E (stale statistics: mod_pct, hours_since_update, no_recompute),
+                       Signal F (implicit conversion: query_id, convert_issue, executions)
+   tempdb_pressure:   Signal A (spill sessions, version_store_mb),
+                       Signal B (PAGELATCH waiters on '2:*'),
+                       Signal C (file capacity: pct_used, free_mb, error 1101/1105 risk),
+                       Signal D (net accumulation sessions: net_tempdb_mb, session_status)
 
 8. SERVER CONTEXT  (cross-DB resource consumption, live mode only)
    CPU ms, logical reads, sessions with waits, avg log write ms per database
@@ -851,7 +865,7 @@ All `snapshot_time` columns are stored in UTC using `datetime.now(timezone.utc)`
 
 ## 10. Knowledge Base — setup_knowledge_base.py
 
-Run once to load 22 runbooks into PostgreSQL with semantic vector embeddings.
+Run once to load 25 runbooks into PostgreSQL with semantic vector embeddings.
 
 ```bash
 python setup_knowledge_base.py           # initial load
@@ -1027,7 +1041,7 @@ psql -U opsinsights_admin -d opsinsights_kb -f database/postgresql/002_fix_monit
 psql -U opsinsights_admin -d opsinsights_kb -f database/postgresql/003_add_postgresql_snapshot_columns.sql
 psql -U opsinsights_admin -d opsinsights_kb -f database/postgresql/004_create_snapshot_replication_lag.sql
 
-# Step 3 — load 22 runbooks
+# Step 3 — load 25 runbooks
 python setup_knowledge_base.py
 
 # Or let preflight handle steps 2-3 automatically:
@@ -1186,7 +1200,7 @@ python run_tests.py
 # Expected: 453 tests, 0 failures
 ```
 
-453 tests across 13 test files covering all detectors, suppression rules, AI validation, sanitisation, preflight checks, quality metrics, runbook retrieval, and correlation logic. The 8 integration tests that make real API calls are automatically skipped unless `ANTHROPIC_API_KEY` is set.
+453 tests across 14 test files covering all detectors, suppression rules, AI validation, sanitisation, preflight checks, quality metrics, runbook retrieval, and correlation logic. The 11 integration tests that make real API calls are automatically skipped unless `ANTHROPIC_API_KEY` is set (442 run without credentials).
 
 See `docs/TESTING.md` for the full per-file breakdown, keyword filter usage, and guidance on adding tests for new detectors.
 
@@ -1243,7 +1257,7 @@ See `docs/TESTING.md` for the full per-file breakdown, keyword filter usage, and
 | `AI_SQL_Analyzer.utils.validation` | `querymetrics_has_jobname_column(conn)` — schema guard for Query Store integration |
 | `AI_SQL_Analyzer.detectors.index_pressure` | `get_index_pressure_evidence_sqlserver()`, `get_index_pressure_evidence_postgresql()`, `detect_index_pressure_pattern()`, `build_index_pressure_description()` — D9 Signal D |
 | `AI_SQL_Analyzer.detectors.pg_maintenance` | `get_pg_table_bloat_evidence()`, `detect_table_bloat_pattern()`, `build_table_bloat_description()` — D12; `get_pg_vacuum_lag_evidence()`, `detect_vacuum_lag_pattern()`, `build_vacuum_lag_description()` — D13 |
-| `AI_SQL_Analyzer.data_sources.postgresql_live` | `get_pg_blocking_evidence()`, `get_pg_lock_chain_evidence()`, `get_pg_memory_evidence()`, `get_pg_cpu_evidence()` (+ cpu_from_statements P5), `get_pg_wal_replication_evidence()`, `get_pg_long_running_evidence()`, `get_pg_query_intelligence_evidence()` (Signals A-E), `get_pg_temp_usage_evidence()`, `get_pg_io_saturation_evidence()`, `get_pg_cross_database_pressure()` |
+| `AI_SQL_Analyzer.data_sources.postgresql_live` | `get_pg_blocking_evidence()`, `get_pg_lock_chain_evidence()`, `get_pg_memory_evidence()`, `get_pg_cpu_evidence()` (+ cpu_from_statements P5), `get_pg_wal_replication_evidence()`, `get_pg_long_running_evidence()`, `get_pg_query_intelligence_evidence()` (Signals A–E; Signal F is SQL Server only — Query Store plan XML not available in PostgreSQL), `get_pg_temp_usage_evidence()`, `get_pg_io_saturation_evidence()`, `get_pg_cross_database_pressure()` |
 | `AI_SQL_Analyzer.data_sources.repository` | `ensure_target_registered_from_ctx()`, `insert_snapshot_blocking()`, `insert_snapshot_memory()`, `insert_snapshot_cpu()`, `insert_snapshot_replication_lag()` |
 | `tests/fixtures/demo_incidents.py` | `get_demo_issues()` → list[dict]; `DEMO_INCIDENTS` — 7 synthetic incidents for `--demo` and integration tests |
 
@@ -1274,6 +1288,7 @@ separately because PostgreSQL system views are structurally different from SQL S
                            │       Signal C: pg_stat_statements cv_exec_time (plan instability)
                            │       Signal D: index_pressure.py scored unused indexes
                            │       Signal E: stale statistics (n_mod_since_analyze)
+                           │       Signal F: not applicable — Query Store plan XML is SQL Server only
                            ├── D10 get_pg_temp_usage_evidence()      pg_stat_database.temp_bytes
                            ├── D11 get_pg_io_saturation_evidence()   pg_statio_user_tables cache miss
                            ├── D12 get_pg_table_bloat_evidence()     n_dead_tup / n_live_tup bloat ratio
