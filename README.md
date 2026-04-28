@@ -44,6 +44,16 @@ The difference from every other SQL Server monitoring tool: they tell you *somet
 
 ---
 
+## How It Works — Technical Summary
+
+At a high level, the system runs on a schedule (SQL Agent job or cron), reads DMVs in a read-only manner (`VIEW SERVER STATE` — no schema changes, no agents, no writes on the monitored server), and runs a set of detectors for blocking, deadlocks, job slowdowns vs baseline, memory and CPU pressure, CDC log scan sessions, tempdb pressure, I/O saturation, and query-level signals including missing indexes, plan instability, stale statistics, and implicit type conversions.
+
+The collected evidence is sanitised (login names hashed, host names redacted) and sent to the AI model alongside the closest matching runbooks retrieved via pgvector cosine similarity from a knowledge base of 31 expert-written troubleshooting guides. When multiple detectors fire concurrently, compound runbooks are promoted deterministically — ensuring the AI receives "why these signals together mean X" guidance, not just individual-signal advice. Each issue produces a structured JSON response with root cause, confidence score, evidence list, and executable SQL steps. Everything is stored in PostgreSQL for incident tracking and trend analysis.
+
+Primary support is SQL Server 2016+ on-premises and Managed Instance. PostgreSQL 10+ is fully supported across 13 detectors including table bloat and XID wraparound risk. Azure SQL Database is validated separately — some DMVs and permissions differ from on-premises.
+
+---
+
 ## Table of Contents
 
 1. [Architecture Overview](#1-architecture-overview)
@@ -872,7 +882,7 @@ All `snapshot_time` columns are stored in UTC using `datetime.now(timezone.utc)`
 
 ## 10. Knowledge Base — setup_knowledge_base.py
 
-Run once to load 25 runbooks into PostgreSQL with semantic vector embeddings.
+Run once to load 31 runbooks into PostgreSQL with semantic vector embeddings.
 
 ```bash
 python setup_knowledge_base.py           # initial load
@@ -881,12 +891,19 @@ python setup_knowledge_base.py --force   # drop and rebuild
 
 Embeds each runbook using `all-MiniLM-L6-v2` (384 dimensions, ~90MB download on first run). Retrieval uses pgvector cosine similarity. Minimum similarity threshold: **0.40** — if no runbook scores above this, no runbook is sent to the AI. A wrong runbook is worse than no runbook.
 
-### Runbook categories (25 runbooks — 17 SQL Server, 8 PostgreSQL)
+### Runbook categories (31 runbooks — 20 SQL Server, 8 PostgreSQL, 3 PostgreSQL compound)
+
+**Single-signal runbooks** retrieve by vector similarity against the issue description.
+**Compound runbooks** (marked †) are promoted deterministically when the correlation engine
+detects their specific multi-signal pattern — ensuring the AI receives "why these two
+signals together mean X" guidance alongside the individual-signal runbooks.
 
 | issue_type | Runbook title |
 |---|---|
 | `job_performance` | SQL Agent Job Slowdown — Triage and Resolution |
 | `blocking` | Blocking and Lock Contention — Active Session Triage |
+| `blocking` † | Uncommitted Transaction Blocking Log Truncation — Cascade to 9002 Risk |
+| `job_performance` † | Job Slowdown Caused Entirely by Blocking — Not a Query Regression |
 | `data_loading_contention` | Reports Slow During Fact Table Refresh — ETL/Read Contention |
 | `query_performance` | Query Intelligence — Missing Index Signal A: Cardinality and Small Table Rules |
 | `query_performance` | Query Intelligence — Signal E: Stale Statistics Causing Plan Regressions |
@@ -898,16 +915,20 @@ Embeds each runbook using `all-MiniLM-L6-v2` (384 dimensions, ~90MB download on 
 | `plan_regression` | Execution Plan Forced or Regressed After Statistics Update |
 | `deadlock` | Deadlock — Circular Lock Dependency Between Sessions |
 | `memory_pressure` | Memory Grant Pressure — RESOURCE_SEMAPHORE Wait |
+| `memory_pressure` † | Memory Grant Undershoot Causing tempdb Spill — Fix Statistics Not RAM |
 | `cpu_pressure` | CPU Saturation — Server-Wide Throughput Degradation |
+| `cpu_pressure` † | CPU Spike Caused by Plan Regression — Force Good Plan Before Tuning |
 | `cdc_log_pressure` | CDC Log Scan Lag — WRITELOG Pressure and Log I/O Saturation |
+| `cdc_log_pressure` † | CDC Log Scan Lag Caused by Storage I/O Saturation — Fix Storage First |
 | `long_running_execution` | Long-Running Execution — High-Risk Active Session Triage |
 | `tempdb_pressure` | tempdb Pressure — Spills, Version Store, Allocation Contention, File Capacity, and Growth |
 | `io_performance` | Storage I/O Saturation — Data File Stall and PAGEIOLATCH Pressure |
 | **PostgreSQL runbooks** | |
 | `wal_replication` | WAL Replication Lag — Replica Behind and Inactive Slot Risk |
+| `wal_replication` † | WAL Replication Lag Driven by Table Bloat — VACUUM Before Tuning Replication |
 | `pg_memory_pressure` | PostgreSQL Memory Pressure — bgwriter and shared_buffers Tuning |
 | `pg_cpu_pressure` | PostgreSQL CPU Pressure — Active Sessions and Autovacuum Saturation |
-| `pg_query_performance` | PostgreSQL Query Intelligence — Seq Scans, Plan Instability, Stale Stats, Index Pressure |
+| `pg_query_performance` | PostgreSQL Query Intelligence — Missing Indexes, Seq Scans, Plan Instability |
 | `pg_temp_pressure` | PostgreSQL Temporary Space Pressure — work_mem Spills to Disk |
 | `pg_io_performance` | PostgreSQL I/O Saturation — Cache Miss Ratio and bgwriter Pressure |
 | `pg_table_bloat` | PostgreSQL Table Bloat — MVCC Dead Tuples Accumulating |
@@ -1048,7 +1069,7 @@ psql -U opsinsights_admin -d opsinsights_kb -f database/postgresql/002_fix_monit
 psql -U opsinsights_admin -d opsinsights_kb -f database/postgresql/003_add_postgresql_snapshot_columns.sql
 psql -U opsinsights_admin -d opsinsights_kb -f database/postgresql/004_create_snapshot_replication_lag.sql
 
-# Step 3 — load 25 runbooks
+# Step 3 — load 31 runbooks
 python setup_knowledge_base.py
 
 # Or let preflight handle steps 2-3 automatically:
@@ -1379,6 +1400,6 @@ and table health (top 20 tables by dead tuple count — enables D12/D13 historic
 
 ---
 
-*477 tests · 11 SQL Server detectors · 13 PostgreSQL detectors · 25 runbooks · dual-engine · provider-agnostic AI · alert quality measured*  
+*477 tests · 11 SQL Server detectors · 13 PostgreSQL detectors · 31 runbooks · dual-engine · provider-agnostic AI · alert quality measured*  
 *Entry point: `python detect_issues.py --help`*  
 *Executive overview: `docs/AI_SQL_Analyzer_README.docx`*

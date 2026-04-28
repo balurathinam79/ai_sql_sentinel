@@ -8,6 +8,52 @@ from __future__ import annotations
 
 from typing import Any
 
+# ── Compound runbook routing ───────────────────────────────────────────────────
+# When multiple detectors fire in the same time window, the correlation engine
+# surfaces concurrent issue_types. This table deterministically promotes a
+# compound-pattern runbook to the top of retrieval results when a known
+# multi-signal combination is detected.
+#
+# Design decisions:
+# - frozenset keys: order-independent matching (blocking+long_running ==
+#   long_running+blocking regardless of which fired first).
+# - Values are (issue_type, title_fragment) tuples. The title_fragment is used
+#   as a secondary filter in the SQL query so the correct compound runbook is
+#   promoted even when multiple runbooks share the same issue_type.
+# - Compound routing runs BEFORE vector search. If a match is found, the
+#   compound runbook is prepended to the top_k results from vector search.
+#   The caller still gets up to top_k runbooks — the compound one does not
+#   consume a slot, it is additive (capped at top_k + 1 total).
+# - If the compound runbook is not found in the database (e.g. after a schema
+#   wipe before --force reload), the function falls back to vector search only.
+COMPOUND_RUNBOOK_RULES: dict[frozenset, tuple[str, str]] = {
+    frozenset({"blocking", "long_running_execution"}): (
+        "blocking",
+        "Uncommitted Transaction Blocking Log Truncation",
+    ),
+    frozenset({"job_performance", "blocking"}): (
+        "job_performance",
+        "Job Slowdown Caused Entirely by Blocking",
+    ),
+    frozenset({"cpu_pressure", "query_intelligence"}): (
+        "cpu_pressure",
+        "CPU Spike Caused by Plan Regression",
+    ),
+    frozenset({"memory_pressure", "tempdb_pressure"}): (
+        "memory_pressure",
+        "Memory Grant Undershoot Causing tempdb Spill",
+    ),
+    frozenset({"cdc_log_pressure", "io_saturation"}): (
+        "cdc_log_pressure",
+        "CDC Log Scan Lag Caused by Storage I/O Saturation",
+    ),
+    frozenset({"wal_replication", "pg_table_bloat"}): (
+        "wal_replication",
+        "WAL Replication Lag Driven by Table Bloat",
+    ),
+}
+
+
 def retrieve_relevant_runbooks(
     *,
     issue_description: str,
@@ -17,6 +63,7 @@ def retrieve_relevant_runbooks(
     issue_type_to_runbook_type: dict | None = None,
     connect_postgres_fn=None,
     min_similarity_overrides: dict | None = None,
+    concurrent_issue_types: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Vector-search the runbooks table using pgvector cosine similarity.
@@ -35,6 +82,13 @@ def retrieve_relevant_runbooks(
     Example: {"blocking": 0.55} raises the floor from 0.40 to 0.55 for
     blocking incidents. Overrides only raise the threshold — they never lower
     it below the default, and they do not suppress the detector itself.
+
+    concurrent_issue_types: optional list of other issue_types that fired in
+    the same detection window (from the correlation engine). When this list
+    forms a known compound pattern in COMPOUND_RUNBOOK_RULES, the matching
+    compound runbook is deterministically promoted to the top of results before
+    vector search runs. This ensures the AI receives multi-signal guidance
+    alongside single-signal runbooks.
 
     Returns: [{title, content, similarity}, ...]
     Falls back to [] gracefully if Postgres/pgvector is unavailable.
@@ -64,6 +118,32 @@ def retrieve_relevant_runbooks(
         else ([runbook_type_raw] if runbook_type_raw is not None else None)
     )
 
+    # ── Compound runbook routing ───────────────────────────────────────────────
+    # When the correlation engine surfaces concurrent_issue_types, check whether
+    # this issue_type combined with any concurrent type matches a known compound
+    # pattern. If so, fetch the compound runbook deterministically and prepend
+    # it to the vector search results.
+    #
+    # Why deterministic: vector similarity alone may not reliably distinguish
+    # "blocking" (single signal) from "blocking + long_running_execution"
+    # (compound signal requiring different fix guidance). A wrong runbook is
+    # actively harmful — the compound routing ensures the right one surfaces.
+    compound_runbook: dict[str, Any] | None = None
+    if concurrent_issue_types and issue_type:
+        # Build the full set: this issue_type + all concurrent ones
+        full_signal_set = frozenset({issue_type} | set(concurrent_issue_types))
+        # Check every compound rule — a subset match is sufficient
+        # (a 3-way concurrent signal should still match 2-way compound rules)
+        for rule_key, (rb_issue_type, rb_title_fragment) in COMPOUND_RUNBOOK_RULES.items():
+            if rule_key.issubset(full_signal_set):
+                # Store match details — compound runbook fetched inside the
+                # main try block where the DB connection is already open.
+                compound_runbook = {
+                    "_fetch_issue_type": rb_issue_type,
+                    "_fetch_title_fragment": rb_title_fragment,
+                }
+                break  # First match wins — rules are ordered by priority above
+
     try:
         # Local import to keep module lightweight and avoid hard dependency if unused.
         from AI_SQL_Analyzer.knowledge_base.embeddings import get_embedding_model
@@ -80,6 +160,36 @@ def retrieve_relevant_runbooks(
 
         conn = connect_postgres_fn()
         cur = conn.cursor()
+
+        # ── Fetch compound runbook if a rule matched ───────────────────────────
+        # Direct title-fragment lookup — no embedding needed, deterministic.
+        fetched_compound: dict[str, Any] | None = None
+        if compound_runbook:
+            try:
+                cur.execute(
+                    """
+                    SELECT title, content,
+                           1.0 AS similarity  -- deterministic promotion, not similarity-scored
+                    FROM runbooks
+                    WHERE issue_type = %s
+                      AND title ILIKE %s
+                    LIMIT 1
+                    """,
+                    (
+                        compound_runbook["_fetch_issue_type"],
+                        f"%{compound_runbook['_fetch_title_fragment']}%",
+                    ),
+                )
+                row = cur.fetchone()
+                if row:
+                    fetched_compound = {
+                        "title": row[0],
+                        "content": row[1],
+                        "similarity": 1.0,  # surfaced deterministically, not by cosine
+                    }
+            except Exception as ce:
+                # Compound lookup failure is non-fatal — fall through to vector search.
+                print(f"ℹ️  Compound runbook lookup skipped: {ce}")
 
         # pgvector HNSW index requires ORDER BY <distance_op> directly.
         # We filter by distance threshold before ordering, then compute
@@ -127,7 +237,7 @@ def retrieve_relevant_runbooks(
         rows = cur.fetchall()
         conn.close()
 
-        return [
+        vector_results = [
             {
                 "title": r[0],
                 "content": r[1],
@@ -135,6 +245,19 @@ def retrieve_relevant_runbooks(
             }
             for r in rows
         ]
+
+        # Prepend compound runbook if found, deduplicating by title.
+        # The compound runbook is additive — it does not displace vector results.
+        # Cap at top_k + 1 to avoid overwhelming the prompt context.
+        if fetched_compound:
+            # Deduplicate: skip if the same runbook was already returned by vector search.
+            already_present = any(
+                r["title"] == fetched_compound["title"] for r in vector_results
+            )
+            if not already_present:
+                return [fetched_compound] + vector_results[:top_k]
+
+        return vector_results
 
     except Exception as e:
         print(f"⚠️  Runbook retrieval skipped (Postgres/pgvector not available): {e}")
