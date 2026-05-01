@@ -499,9 +499,11 @@ DETECTOR PHASE (11 detectors run sequentially)
 SUPPRESSION PHASE (Phase 1 — per issue, before any AI call)
   │
   └─ should_suppress(issue, recent_incidents) → (bool, reason_str)
-      ├─ Rule 1: MAINTENANCE_WINDOW — blanket suppression during configured hours
+      ├─ Rule 1: MAINTENANCE_WINDOW — suppresses non-critical alerts during configured hours
       │   .env: MAINTENANCE_WINDOW_START=02:00, MAINTENANCE_WINDOW_END=04:00
       │   Supports midnight-crossing windows (e.g. 22:00–02:00)
+      │   Exempt (always fire): deadlock, memory_pressure, cpu_pressure,
+      │   tempdb_pressure, io_saturation, hot_page_latch_contention
       ├─ Rule 2: KNOWN_SLOW_JOBS — permanent suppression for listed job names
       │   .env: SUPPRESS_JOB_NAMES=MonthEnd_Recon,Annual_Archival (case-insensitive)
       │   Applied only to job_slowdown and contention_lock_blocking (not server-wide)
@@ -699,7 +701,7 @@ Phase 1 added suppression rules. Phase 2 added measurement. Together they answer
 
 | Rule | `.env` setting | Behaviour |
 |---|---|---|
-| Maintenance window | `MAINTENANCE_WINDOW_START=02:00`, `MAINTENANCE_WINDOW_END=04:00` | Blanket suppression; supports midnight-crossing windows |
+| Maintenance window | `MAINTENANCE_WINDOW_START=02:00`, `MAINTENANCE_WINDOW_END=04:00` | Suppresses non-critical alerts; supports midnight-crossing windows. Critical types (`deadlock`, `memory_pressure`, `cpu_pressure`, `tempdb_pressure`, `io_saturation`, `hot_page_latch_contention`) are exempt and always fire. |
 | Known slow jobs | `SUPPRESS_JOB_NAMES=MonthEnd_Recon,Annual_Archival` | Case-insensitive; job-scoped detectors only |
 | Cooldown | `SUPPRESS_COOLDOWN_MINUTES=120` | Per job+type pair; set 0 to disable |
 | Minimum threshold | `D1_MIN_PCT_SLOWER=0`, `D8_MIN_SCORE=3` | Raises alert floor above detector minimum |
@@ -1364,7 +1366,7 @@ See `docs/TESTING.md` for the full per-file breakdown, keyword filter usage, and
 | `AI_SQL_Analyzer.detectors.hot_page_latch` | `get_hot_page_latch_evidence(db_password)` → dict with keys hot_pages/waiters; `detect_hot_page_latch_pattern(hot_page_df)` — D14; `build_hot_page_latch_description(hot_page_df, waiters_df)`. Constants: `HOT_PAGE_WAITER_THRESHOLD=3`, `HOT_PAGE_WAIT_MS_MIN=100`. Note: `sys.indexes` is current-DB scoped — `index_name` NULL for pages in other databases; `OBJECT_NAME(object_id, database_id)` two-arg form resolves `object_name` cross-database correctly. |
 | `AI_SQL_Analyzer.persistence.storage` | **Group A.** `extract_json_object(text)` — pure JSON parser; `_validate_ai_response(result)` — schema enforcement, confidence normalisation; `_get_severity_score(issue)` — D8 severity extractor; `store_incident(...)` — INSERT public.incidents (Neon PG); `_record_alert_quality(...)` — INSERT public.alert_quality (Neon PG); `validate_schema(...)` — validates Neon PG schema |
 | `AI_SQL_Analyzer.knowledge_base.incident_memory` | **Group B.** `fetch_recent_incidents_for_job(job_name, ...)` — DB read, cross-incident memory; `summarize_job_memory(job_name, df, lookback_days)` — pure, formats history for prompt; `summarize_this_run(issues)` — pure, formats run context |
-| `AI_SQL_Analyzer.quality.suppression` | `should_suppress(issue, recent_incidents)` → (bool, reason_str) — 4 rules, pure function, no DB calls |
+| `AI_SQL_Analyzer.quality.suppression` | `should_suppress(issue, recent_incidents)` → (bool, reason_str) — 4 rules, pure function, no DB calls. `_CRITICAL_TYPES` exempts deadlock/memory/cpu/tempdb/io/hot_page_latch from maintenance window suppression. |
 | `AI_SQL_Analyzer.quality.metrics` | `compute_quality_report(conn, lookback_days)` → dict; `print_quality_report(conn, lookback_days)` |
 | `AI_SQL_Analyzer.quality.feedback` | `record_feedback(conn, incident_id, result, notes)` — operator labelling |
 | `AI_SQL_Analyzer.ai.client` | `_init_ai_client()` — validates key, creates Anthropic client (once); `call_claude_with_retries(...)` — delegates to LLMClient |

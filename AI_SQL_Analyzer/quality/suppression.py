@@ -60,6 +60,19 @@ _audit = logging.getLogger("ops_audit")
 _JOB_SCOPED_TYPES = frozenset({"job_slowdown", "contention_lock_blocking"})
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Issue types that must fire even inside a maintenance window.
+# These represent active failures that can cause data loss or outages.
+# ─────────────────────────────────────────────────────────────────────────────
+_CRITICAL_TYPES = frozenset({
+    "deadlock",
+    "memory_pressure",
+    "cpu_pressure",
+    "tempdb_pressure",
+    "io_saturation",
+    "hot_page_latch_contention",
+})
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Public entry point
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -90,10 +103,13 @@ def should_suppress(
     job_name   = issue.get("job_name", "")
 
     # Rule 1 — MAINTENANCE WINDOW (highest priority, blanket suppression)
-    suppressed, reason = _check_maintenance_window()
-    if suppressed:
-        _log_suppression(issue_type, job_name, reason)
-        return True, reason
+    # Critical issue types are exempt — a tempdb full or deadlock storm during
+    # maintenance still needs to be surfaced. Everything else is suppressed.
+    if issue_type not in _CRITICAL_TYPES:
+        suppressed, reason = _check_maintenance_window()
+        if suppressed:
+            _log_suppression(issue_type, job_name, reason)
+            return True, reason
 
     # Rule 2 — KNOWN SLOW JOBS (job-scoped only)
     if issue_type in _JOB_SCOPED_TYPES:

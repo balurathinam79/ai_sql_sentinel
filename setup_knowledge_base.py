@@ -2,6 +2,7 @@ import os
 import sys
 import argparse
 import psycopg2
+from psycopg2 import sql as pg_sql
 from dotenv import load_dotenv
 from sentence_transformers import SentenceTransformer
 
@@ -93,7 +94,11 @@ def setup_vector_table(force=False):
     """)
 
     pg_user = os.getenv("PG_USER", "opsinsights_admin")
-    cursor.execute(f"ALTER TABLE runbooks OWNER TO {pg_user}")
+    cursor.execute(
+        pg_sql.SQL("ALTER TABLE runbooks OWNER TO {}").format(
+            pg_sql.Identifier(pg_user)
+        )
+    )
     cursor.execute("REVOKE ALL ON TABLE runbooks FROM opsinsights_ro")
     cursor.execute("GRANT ALL ON TABLE runbooks TO opsinsights_admin")
     cursor.execute("GRANT SELECT ON TABLE runbooks TO opsinsights_ro")
@@ -177,12 +182,16 @@ Recommended actions (in order):
 1. If data volume grew: validate batch sizing; add/revise rowcount-based partitioning.
 2. If index fragmentation > 30% on a key index: rebuild that specific index.
    First identify the fragmented index:
-     SELECT OBJECT_NAME(object_id) AS table_name, name AS index_name,
-            avg_fragmentation_in_percent
-     FROM sys.dm_db_index_physical_stats(DB_ID(), NULL, NULL, NULL, 'LIMITED')
-     JOIN sys.indexes USING (object_id, index_id)
-     WHERE avg_fragmentation_in_percent > 30 AND index_id > 0
-     ORDER BY avg_fragmentation_in_percent DESC;
+     SELECT OBJECT_NAME(ips.object_id) AS table_name,
+            i.name                     AS index_name,
+            ips.avg_fragmentation_in_percent
+     FROM sys.dm_db_index_physical_stats(DB_ID(), NULL, NULL, NULL, 'LIMITED') ips
+     JOIN sys.indexes i
+       ON ips.object_id = i.object_id
+      AND ips.index_id  = i.index_id
+     WHERE ips.avg_fragmentation_in_percent > 30
+       AND ips.index_id > 0
+     ORDER BY ips.avg_fragmentation_in_percent DESC;
    Then rebuild only that index: ALTER INDEX <index_name> ON <schema>.<table> REBUILD;
    Do NOT use sp_MSforeachtable to rebuild all indexes — it is untargeted, can run
    for hours, and triggers full locks on every table on the instance.
@@ -963,8 +972,8 @@ Investigation steps (first 5 minutes):
 1. Identify the worst-stalling file and its physical path:
    SELECT DB_NAME(fs.database_id) AS db_name,
           mf.physical_name,
-          fs.io_stall_read  / NULLIF(fs.num_of_reads,  0) AS avg_read_ms,
-          fs.io_stall_write / NULLIF(fs.num_of_writes, 0) AS avg_write_ms,
+          fs.io_stall_read_ms  / NULLIF(fs.num_of_reads,  0) AS avg_read_ms,
+          fs.io_stall_write_ms / NULLIF(fs.num_of_writes, 0) AS avg_write_ms,
           fs.num_of_reads + fs.num_of_writes               AS total_ios
    FROM sys.dm_io_virtual_file_stats(NULL, NULL) fs
    JOIN sys.master_files mf ON fs.database_id = mf.database_id
@@ -1419,7 +1428,7 @@ Signal fingerprint:
   AND/OR version_store_mb >= 10,000 (version store approaching exhaustion)
 - Signal B: wait_type IN ('PAGELATCH_EX','PAGELATCH_UP') AND wait_resource LIKE '2:%'
   with >= 3 concurrent waiters (tempdb allocation page contention)
-- Signal C: any tempdb data file >= 85% of its configured maximum size
+- Signal C: any tempdb data file >= 85% of its current configured file size
   (file capacity approaching limit — error 1101/1105 risk)
 - Signal D: session holding >= 100MB net tempdb space without active spill
   (unexplained growth — open cursor, abandoned temp table, or ETL leak)
@@ -1865,8 +1874,8 @@ Diagnostic query — log file I/O stall for databases with CDC enabled:
       DB_NAME(fs.database_id)                             AS database_name,
       mf.physical_name,
       mf.name                                             AS logical_name,
-      fs.io_stall_write / NULLIF(fs.num_of_writes, 0)    AS avg_write_stall_ms,
-      fs.io_stall_read  / NULLIF(fs.num_of_reads,  0)    AS avg_read_stall_ms,
+      fs.io_stall_write_ms / NULLIF(fs.num_of_writes, 0)    AS avg_write_stall_ms,
+      fs.io_stall_read_ms  / NULLIF(fs.num_of_reads,  0)    AS avg_read_stall_ms,
       fs.num_of_writes,
       fs.num_of_reads,
       fs.size_on_disk_bytes / 1048576                     AS size_mb,
@@ -2147,7 +2156,9 @@ and the shared_buffers pool:
   - shared_buffers: PostgreSQL's buffer pool. Dirty pages are flushed by bgwriter.
   - If bgwriter cannot flush fast enough → maxwritten_clean increments
   - If backends must flush their own dirty pages → buffers_backend_fsync increments
-  - Both signals indicate shared_buffers is undersized relative to the write rate.
+  - Both signals indicate the buffer write path is under pressure — this can be caused
+    by shared_buffers being undersized, bgwriter settings too conservative, checkpoint
+    pressure spreading too much I/O into query execution time, or storage latency.
 
 Signal severity interpretation:
   maxwritten_clean > 0   → bgwriter is struggling. Investigate.
@@ -2191,13 +2202,19 @@ Investigation steps:
    -- On Linux: iostat -x 1 10  (check %util for the data disk)
 
 Recommended actions (in order):
-1. If buffers_backend_fsync > 0 (CRITICAL — do this first):
-   a. Increase shared_buffers (requires restart):
-      ALTER SYSTEM SET shared_buffers = '4GB';  -- typically 25-40% of total RAM
-      -- Then restart PostgreSQL
-   b. Ensure checkpoint_completion_target is high enough to spread checkpoint I/O:
+1. If buffers_backend_fsync > 0 (CRITICAL — investigate before resizing):
+   First determine whether the pressure is from buffer pool sizing, checkpoint
+   behaviour, bgwriter settings, or storage latency — each has a different fix.
+   a. Check storage I/O latency first (storage saturation rules out a memory fix):
+      -- On Linux: iostat -x 1 10  (if %util > 80%, fix storage before tuning PG)
+   b. Check checkpoint write pressure:
       ALTER SYSTEM SET checkpoint_completion_target = 0.9;
-      SELECT pg_reload_conf();
+      SELECT pg_reload_conf();  -- spreads checkpoint I/O; no restart needed
+   c. If working set is genuinely larger than the buffer pool AND OS has free RAM,
+      increase shared_buffers (requires restart):
+      ALTER SYSTEM SET shared_buffers = '4GB';  -- typically 25-40% of total RAM
+      -- Caution: increasing shared_buffers on slow storage increases checkpoint
+      -- write pressure. Confirm storage can sustain the additional dirty page writes.
 
 2. If maxwritten_clean > 100 (bgwriter struggling):
    a. Increase bgwriter_lru_maxpages to let bgwriter flush more per sweep:
@@ -2220,7 +2237,10 @@ Recommended actions (in order):
 Escalation:
 - buffers_backend_fsync rising continuously: storage or configuration crisis.
   Escalate to infrastructure — disk health check required.
-- Sessions queuing in BufferPin for > 5 minutes: shared_buffers emergency resize needed.
+- Sessions waiting on BufferPin for > 5 minutes: investigate long-running queries,
+  open cursors, VACUUM interactions, or sessions holding buffer pins. Resize
+  shared_buffers only if evidence shows buffer pool churn or eviction pressure —
+  BufferPin contention is not always a memory-size problem.
 - System OOM killer active (check /var/log/syslog): add RAM or reduce work_mem urgently.
 """
         },

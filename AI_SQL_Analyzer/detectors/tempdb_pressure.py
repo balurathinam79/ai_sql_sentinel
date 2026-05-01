@@ -32,11 +32,13 @@ Signal B — PAGELATCH contention on tempdb allocation pages
   Fix path: add tempdb data files (one per CPU core, up to 8).
   Source: sys.dm_exec_requests WHERE wait_resource LIKE '2:%'
 
-Signal C — tempdb file capacity approaching maximum
-  If any tempdb data file reaches TEMPDB_FILE_PCT_CRITICAL % of its
-  configured maximum size, SQL Server cannot extend it further. The next
+Signal C — tempdb current file usage approaching capacity
+  If any tempdb data file is >= TEMPDB_FILE_PCT_CRITICAL percent used based on
+  (total_page_count - unallocated_extent_page_count) / total_page_count,
+  the detector fires. This measures actual page allocation within the current
+  file size — not the configured max_size ceiling. The next allocation may
+  trigger autogrowth; if autogrowth is disabled or disk is full, the next
   allocation fails with error 1101/1105, causing ALL writes to fail.
-  This fires before the disk-full event — giving time to act.
   Source: sys.dm_db_file_space_usage JOIN tempdb.sys.database_files
   Note: sys.dm_db_file_space_usage is tempdb-specific and available from
   any database context (no USE tempdb required).
@@ -89,6 +91,8 @@ def detect_tempdb_pressure_pattern(
               version_store_mb >= VERSION_STORE_MB_CRITICAL (in .attrs)
     Signal B: >= PAGELATCH_WAITER_THRESHOLD concurrent allocation waiters
     Signal C: any tempdb data file >= TEMPDB_FILE_PCT_CRITICAL % used
+              (measured as (total_page_count - unallocated_extent_page_count)
+               / total_page_count — current allocated usage, not max_size)
     Signal D: any session holding >= NET_GROWTH_MB_THRESHOLD MB net (accumulating)
     """
     # Signal A — spill threshold

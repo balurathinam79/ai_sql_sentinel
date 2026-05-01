@@ -163,7 +163,11 @@ def build_io_saturation_description(
                 | (file_stats_df["avg_write_stall_ms"].fillna(0) > WRITE_STALL_MS_THRESHOLD)
             ]
             if len(flagged) > 0:
-                worst = flagged.loc[flagged["avg_read_stall_ms"].fillna(0).idxmax()]
+                flagged = flagged.copy()
+                flagged["max_stall_ms"] = flagged[
+                    ["avg_read_stall_ms", "avg_write_stall_ms"]
+                ].fillna(0).max(axis=1)
+                worst = flagged.loc[flagged["max_stall_ms"].idxmax()]
                 parts.append(
                     f"{len(flagged)} data file(s) exceeding stall threshold "
                     f"(>{READ_STALL_MS_THRESHOLD}ms). "

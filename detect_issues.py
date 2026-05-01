@@ -435,26 +435,30 @@ def get_query_intelligence_evidence() -> dict:
 
 def detect_query_intelligence_pattern(
     missing_idx_df, plan_instability_df, top_resource_df,
-    index_pressure_df=None,   # Signal D — backward-compatible default
-    stale_stats_df=None,      # Signal E — backward-compatible default
-    implicit_convert_df=None, # Signal F — backward-compatible default
+    index_pressure_df=None,      # Signal D — backward-compatible default
+    stale_stats_df=None,         # Signal E — backward-compatible default
+    implicit_convert_df=None,    # Signal F — backward-compatible default
+    sampled_stats_quality_df=None, # Signal G — backward-compatible default
 ) -> bool:
-    """Proxy: True if any D9 signal crosses its threshold (A/B/C/D/E/F)."""
+    """Proxy: True if any D9 signal crosses its threshold (A/B/C/D/E/F/G)."""
     from AI_SQL_Analyzer.detectors.query_intelligence import detect_query_intelligence_pattern as _impl
     return _impl(missing_idx_df, plan_instability_df, top_resource_df,
-                 index_pressure_df, stale_stats_df, implicit_convert_df)
+                 index_pressure_df, stale_stats_df, implicit_convert_df,
+                 sampled_stats_quality_df)
 
 
 def build_query_intelligence_description(
     missing_idx_df, plan_instability_df, top_resource_df,
-    index_pressure_df=None,   # Signal D — backward-compatible default
-    stale_stats_df=None,      # Signal E — backward-compatible default
-    implicit_convert_df=None, # Signal F — backward-compatible default
+    index_pressure_df=None,      # Signal D — backward-compatible default
+    stale_stats_df=None,         # Signal E — backward-compatible default
+    implicit_convert_df=None,    # Signal F — backward-compatible default
+    sampled_stats_quality_df=None, # Signal G — backward-compatible default
 ) -> str:
-    """Proxy: build description string for register_issue() (Signals A/B/C/D/E/F)."""
+    """Proxy: build description string for register_issue() (Signals A/B/C/D/E/F/G)."""
     from AI_SQL_Analyzer.detectors.query_intelligence import build_query_intelligence_description as _impl
     return _impl(missing_idx_df, plan_instability_df, top_resource_df,
-                 index_pressure_df, stale_stats_df, implicit_convert_df)
+                 index_pressure_df, stale_stats_df, implicit_convert_df,
+                 sampled_stats_quality_df)
 
 
 # ── Detector 10 proxies ───────────────────────────────────────────────────────
@@ -1424,23 +1428,25 @@ def _run_date_range(date_range_str: str, no_ai: bool = False) -> int:
         # in one incident: tables that need indexes AND tables burdened by unused ones.
         # Signal E (stale_stats) and Signal F (implicit_conversions) added in v3.9.0.
         qi_evidence      = get_query_intelligence_evidence()
-        qi_missing       = qi_evidence.get("missing_indexes",     pd.DataFrame())
-        qi_plans         = qi_evidence.get("plan_instability",    pd.DataFrame())
-        qi_top           = qi_evidence.get("top_resource",        pd.DataFrame())
-        qi_idx_press     = qi_evidence.get("index_pressure",      pd.DataFrame())  # Signal D
-        qi_stale_stats   = qi_evidence.get("stale_stats",         pd.DataFrame())  # Signal E
-        qi_implicit_conv = qi_evidence.get("implicit_conversions", pd.DataFrame()) # Signal F
+        qi_missing       = qi_evidence.get("missing_indexes",      pd.DataFrame())
+        qi_plans         = qi_evidence.get("plan_instability",     pd.DataFrame())
+        qi_top           = qi_evidence.get("top_resource",         pd.DataFrame())
+        qi_idx_press     = qi_evidence.get("index_pressure",       pd.DataFrame())  # Signal D
+        qi_stale_stats   = qi_evidence.get("stale_stats",          pd.DataFrame())  # Signal E
+        qi_implicit_conv = qi_evidence.get("implicit_conversions", pd.DataFrame())  # Signal F
+        qi_sampled_stats = qi_evidence.get("sampled_stats_quality", pd.DataFrame()) # Signal G
         if detect_query_intelligence_pattern(
             qi_missing, qi_plans, qi_top, qi_idx_press,
-            qi_stale_stats, qi_implicit_conv,
+            qi_stale_stats, qi_implicit_conv, qi_sampled_stats,
         ):
             qi_desc = build_query_intelligence_description(
                 qi_missing, qi_plans, qi_top, qi_idx_press,
-                qi_stale_stats, qi_implicit_conv,
+                qi_stale_stats, qi_implicit_conv, qi_sampled_stats,
             )
             qi_combined = pd.concat(
                 [df for df in [qi_missing, qi_plans, qi_top, qi_idx_press,
-                                qi_stale_stats, qi_implicit_conv] if len(df) > 0],
+                                qi_stale_stats, qi_implicit_conv,
+                                qi_sampled_stats] if len(df) > 0],
                 ignore_index=True,
             )
             qi_combined.attrs["missing_index_count"]    = len(qi_missing)
@@ -1449,6 +1455,7 @@ def _run_date_range(date_range_str: str, no_ai: bool = False) -> int:
             qi_combined.attrs["index_pressure_count"]   = len(qi_idx_press)   # Signal D
             qi_combined.attrs["stale_stats_count"]      = len(qi_stale_stats)  # Signal E
             qi_combined.attrs["implicit_convert_count"] = len(qi_implicit_conv) # Signal F
+            qi_combined.attrs["sampled_stats_count"]    = len(qi_sampled_stats) # Signal G
             register_issue(
                 issues=issues,
                 issue_type="query_intelligence",
@@ -2259,23 +2266,25 @@ Historical mode requires:
     # ── Detector 9: Query intelligence ────────────────────────────────────────
     # Fires in BOTH live and historical mode (Query Store + plan cache are durable).
     qi_evidence      = get_query_intelligence_evidence()
-    qi_missing       = qi_evidence.get("missing_indexes",      pd.DataFrame())
-    qi_plans         = qi_evidence.get("plan_instability",     pd.DataFrame())
-    qi_top           = qi_evidence.get("top_resource",         pd.DataFrame())
-    qi_idx_press     = qi_evidence.get("index_pressure",       pd.DataFrame())  # Signal D
-    qi_stale_stats   = qi_evidence.get("stale_stats",          pd.DataFrame())  # Signal E
-    qi_implicit_conv = qi_evidence.get("implicit_conversions", pd.DataFrame())  # Signal F
+    qi_missing       = qi_evidence.get("missing_indexes",       pd.DataFrame())
+    qi_plans         = qi_evidence.get("plan_instability",      pd.DataFrame())
+    qi_top           = qi_evidence.get("top_resource",          pd.DataFrame())
+    qi_idx_press     = qi_evidence.get("index_pressure",        pd.DataFrame())  # Signal D
+    qi_stale_stats   = qi_evidence.get("stale_stats",           pd.DataFrame())  # Signal E
+    qi_implicit_conv = qi_evidence.get("implicit_conversions",  pd.DataFrame())  # Signal F
+    qi_sampled_stats = qi_evidence.get("sampled_stats_quality", pd.DataFrame())  # Signal G
     if detect_query_intelligence_pattern(
         qi_missing, qi_plans, qi_top, qi_idx_press,
-        qi_stale_stats, qi_implicit_conv,
+        qi_stale_stats, qi_implicit_conv, qi_sampled_stats,
     ):
         qi_desc = build_query_intelligence_description(
             qi_missing, qi_plans, qi_top, qi_idx_press,
-            qi_stale_stats, qi_implicit_conv,
+            qi_stale_stats, qi_implicit_conv, qi_sampled_stats,
         )
         qi_combined = pd.concat(
             [df for df in [qi_missing, qi_plans, qi_top, qi_idx_press,
-                           qi_stale_stats, qi_implicit_conv] if len(df) > 0],
+                           qi_stale_stats, qi_implicit_conv,
+                           qi_sampled_stats] if len(df) > 0],
             ignore_index=True,
         )
         qi_combined.attrs["missing_index_count"]    = len(qi_missing)
@@ -2284,6 +2293,7 @@ Historical mode requires:
         qi_combined.attrs["index_pressure_count"]   = len(qi_idx_press)
         qi_combined.attrs["stale_stats_count"]      = len(qi_stale_stats)
         qi_combined.attrs["implicit_convert_count"] = len(qi_implicit_conv)
+        qi_combined.attrs["sampled_stats_count"]    = len(qi_sampled_stats)  # Signal G
         register_issue(
             issues=issues, issue_type="query_intelligence",
             job_name="QUERY_INTELLIGENCE",
