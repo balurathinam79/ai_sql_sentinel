@@ -142,6 +142,8 @@ ISSUE_TYPE_TO_RUNBOOK_TYPE: dict[str, "str | list[str]"] = {
     "tempdb_pressure":          ["tempdb_pressure", "io_performance"],
     # Detector 11: Storage I/O saturation — live-only
     "io_saturation":            "io_performance",
+    # Detector 14: Hot page / last-page insert latch contention — live-only
+    "hot_page_latch_contention": "hot_page_latch_contention",
 }
 
 # ── PostgreSQL runbook type mapping ──────────────────────────────────────────
@@ -545,6 +547,25 @@ def build_io_saturation_description(file_stats_df, pageiolatch_df) -> str:
     """Proxy: build description string for register_issue()."""
     from AI_SQL_Analyzer.detectors.io_saturation import build_io_saturation_description as _impl
     return _impl(file_stats_df, pageiolatch_df)
+
+
+# ── Detector 14: Hot page / last-page insert latch contention ─────────────────
+def get_hot_page_latch_evidence() -> dict:
+    """Proxy: collect PAGELATCH_EX/SH evidence on user-database pages (not tempdb)."""
+    from AI_SQL_Analyzer.detectors.hot_page_latch import get_hot_page_latch_evidence as _impl
+    return _impl(_DB_PASSWORD)
+
+
+def detect_hot_page_latch_pattern(hot_page_df) -> bool:
+    """Proxy: True if any user-database page has >= HOT_PAGE_WAITER_THRESHOLD PAGELATCH waiters."""
+    from AI_SQL_Analyzer.detectors.hot_page_latch import detect_hot_page_latch_pattern as _impl
+    return _impl(hot_page_df)
+
+
+def build_hot_page_latch_description(hot_page_df, waiters_df=None) -> str:
+    """Proxy: build description string for register_issue()."""
+    from AI_SQL_Analyzer.detectors.hot_page_latch import build_hot_page_latch_description as _impl
+    return _impl(hot_page_df, waiters_df)
 
 
 # --------------------------------------------
@@ -1540,6 +1561,28 @@ def _run_date_range(date_range_str: str, no_ai: bool = False) -> int:
                 event_start=TARGET_DATE, event_end=TARGET_DATE,
             )
 
+        # ── Detector 14: hot page latch contention — live-only ─────────────
+        hpl_evidence  = get_hot_page_latch_evidence()
+        hpl_pages     = hpl_evidence.get("hot_pages",  pd.DataFrame())
+        hpl_waiters   = hpl_evidence.get("waiters",    pd.DataFrame())
+        if detect_hot_page_latch_pattern(hpl_pages):
+            hpl_desc = build_hot_page_latch_description(hpl_pages, hpl_waiters)
+            hpl_combined = pd.concat(
+                [df for df in [hpl_pages, hpl_waiters] if len(df) > 0],
+                ignore_index=True,
+            )
+            hpl_combined.attrs["hot_page_count"]   = len(hpl_pages)
+            hpl_combined.attrs["total_waiters"]     = len(hpl_waiters)
+            top_waiter_count = int(hpl_pages.iloc[0].get("waiter_count", 0)) if len(hpl_pages) > 0 else 0
+            hpl_combined.attrs["max_waiter_count"]  = top_waiter_count
+            register_issue(
+                issues=issues, issue_type="hot_page_latch_contention",
+                job_name="HOT_PAGE_LATCH", current=0, baseline=0,
+                query_data=pd.DataFrame(), block_df=pd.DataFrame(),
+                description=hpl_desc, resource_df=hpl_combined,
+                event_start=TARGET_DATE, event_end=TARGET_DATE,
+            )
+
         results = _run_analysis_loop(issues, server_context_cached, store_results=True)
         total_issues += len([r for r in results if not r.get("suppressed")])
         print(f"\n  ✅  {label} complete — {len(issues)} issue(s) found, {len(results)} analysed.")
@@ -2325,6 +2368,29 @@ Historical mode requires:
             description=desc, resource_df=alertable_df,
             event_start=lr_event_time,
             event_end=lr_event_time,
+        )
+
+    # ── Detector 14: hot page / last-page insert latch — live-only ─────
+    hpl_evidence = get_hot_page_latch_evidence()
+    hpl_pages    = hpl_evidence.get("hot_pages", pd.DataFrame())
+    hpl_waiters  = hpl_evidence.get("waiters",   pd.DataFrame())
+    if detect_hot_page_latch_pattern(hpl_pages):
+        hpl_desc     = build_hot_page_latch_description(hpl_pages, hpl_waiters)
+        hpl_combined = pd.concat(
+            [df for df in [hpl_pages, hpl_waiters] if len(df) > 0],
+            ignore_index=True,
+        )
+        hpl_combined.attrs["hot_page_count"]   = len(hpl_pages)
+        hpl_combined.attrs["total_waiters"]    = len(hpl_waiters)
+        hpl_combined.attrs["max_waiter_count"] = (
+            int(hpl_pages.iloc[0].get("waiter_count", 0)) if len(hpl_pages) > 0 else 0
+        )
+        register_issue(
+            issues=issues, issue_type="hot_page_latch_contention",
+            job_name="HOT_PAGE_LATCH",
+            current=0, baseline=0,
+            query_data=pd.DataFrame(), block_df=pd.DataFrame(),
+            description=hpl_desc, resource_df=hpl_combined,
         )
 
     # ── No issues ─────────────────────────────────────────────────────────────

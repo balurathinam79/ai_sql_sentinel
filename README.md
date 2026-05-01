@@ -46,11 +46,11 @@ The difference from every other SQL Server monitoring tool: they tell you *somet
 
 ## How It Works — Technical Summary
 
-At a high level, the system runs on a schedule (SQL Agent job or cron), reads DMVs in a read-only manner (`VIEW SERVER STATE` — no schema changes, no agents, no writes on the monitored server), and runs a set of detectors for blocking, deadlocks, job slowdowns vs baseline, memory and CPU pressure, CDC log scan sessions, tempdb pressure, I/O saturation, and query-level signals including missing indexes, plan instability, stale statistics, and implicit type conversions.
+At a high level, the system runs on a schedule (SQL Agent job or cron), reads DMVs in a read-only manner (`VIEW SERVER STATE` — no schema changes, no agents, no writes on the monitored server), and runs a set of detectors for blocking, deadlocks, job slowdowns vs baseline, memory and CPU pressure, CDC log scan sessions, tempdb pressure, I/O saturation, hot page latch contention, and query-level signals including missing indexes, plan instability, stale statistics, and implicit type conversions.
 
-The collected evidence is sanitised (login names hashed, host names redacted) and sent to the AI model alongside the closest matching runbooks retrieved via pgvector cosine similarity from a knowledge base of 31 expert-written troubleshooting guides. When multiple detectors fire concurrently, compound runbooks are promoted deterministically — ensuring the AI receives "why these signals together mean X" guidance, not just individual-signal advice. Each issue produces a structured JSON response with root cause, confidence score, evidence list, and executable SQL steps. Everything is stored in PostgreSQL for incident tracking and trend analysis.
+The collected evidence is sanitised (login names hashed, host names redacted) and sent to the AI model alongside the closest matching runbooks retrieved via pgvector cosine similarity from a knowledge base of 32 expert-written troubleshooting guides. When multiple detectors fire concurrently, compound runbooks are promoted deterministically — ensuring the AI receives "why these signals together mean X" guidance, not just individual-signal advice. Each issue produces a structured JSON response with root cause, confidence score, evidence list, and executable SQL steps. Everything is stored in PostgreSQL for incident tracking and trend analysis.
 
-Primary support is SQL Server 2016+ on-premises and Managed Instance. PostgreSQL 10+ is fully supported across 13 detectors including table bloat and XID wraparound risk. Azure SQL Database is validated separately — some DMVs and permissions differ from on-premises.
+Primary support is SQL Server 2016+ on-premises and Managed Instance. PostgreSQL 10+ is fully supported across 11 detectors including table bloat and XID wraparound risk. Azure SQL Database is validated separately — some DMVs and permissions differ from on-premises.
 
 ---
 
@@ -59,7 +59,7 @@ Primary support is SQL Server 2016+ on-premises and Managed Instance. PostgreSQL
 1. [Architecture Overview](#1-architecture-overview)
 2. [Project Structure](#2-project-structure)
 3. [Full Execution Flow](#3-full-execution-flow)
-4. [The 11 Detectors](#4-the-11-detectors)
+4. [The 14 Detectors](#4-the-14-detectors)
 5. [Alert Quality — Phase 1 & 2](#5-alert-quality--phase-1--2)
 6. [The AI Analysis Pipeline](#6-the-ai-analysis-pipeline)
 7. [Historical Mode — `--date` and `--date-range`](#7-historical-mode----date-and---date-range)
@@ -95,11 +95,11 @@ Primary support is SQL Server 2016+ on-premises and Managed Instance. PostgreSQL
 │   MONITORED SOURCES  │    │   DETECTION ENGINE                  │
 │   (read-only)        │    │                                     │
 │                      │◄───│  --engine sqlserver (default)       │
-│  SQL SERVER          │    │    11 Detectors: D1–D11             │
+│  SQL SERVER          │    │    12 Detectors (D1–D11, D14)       │
 │  sys.dm_exec_*       │    │    VIEW SERVER STATE only           │
 │  ring buffers        │    │                                     │
 │  job history (msdb)  │    │  --engine postgresql                │
-│                      │    │    13 Detectors: D2–D13             │
+│                      │    │    11 Detectors (D2, D4–D13)        │
 │  PostgreSQL          │    │    pg_monitor role only             │
 │  pg_stat_*           │    │                                     │
 │  pg_stat_statements  │    │  Both engines share:                │
@@ -202,7 +202,7 @@ AI_SQL_Analyzer/                    ← project root
 │   ├── test_quality_metrics.py     ← 29 tests: quality scorecard computation
 │   ├── test_correlation.py         ← 15 tests: time-overlap grouping, blocking window
 │   ├── test_retrieval.py           ← 12 tests: runbook retrieval, similarity threshold
-│   ├── test_query_intelligence.py  ← 47 tests: D9 Signals A–F, thresholds, cardinality, stale stats, implicit conversion
+│   ├── test_query_intelligence.py  ← 47 tests: D9 Signals A–G, thresholds, cardinality, stale stats, implicit conversion, sampled stats quality
 │   ├── test_tempdb_pressure.py     ← 70 tests: D10 all four signals (A/B/C/D), file capacity, net growth
 │   ├── test_io_saturation.py       ← 30 tests: D11 read/write stall thresholds, PAGEIOLATCH
 │   ├── test_pg_maintenance.py      ← 46 tests: D12 table bloat + D13 vacuum lag + XID wraparound
@@ -233,6 +233,8 @@ AI_SQL_Analyzer/                    ← project root
     │   ├── index_pressure.py       ← D9 Signal D scoring engine — unused high-cost indexes on write-heavy tables
     │   ├── tempdb_pressure.py      ← get_tempdb_pressure_evidence(), detect_tempdb_pressure_pattern() — D10
     │   ├── io_saturation.py        ← get_io_saturation_evidence(), detect_io_saturation_pattern() — D11
+    │   ├── hot_page_latch.py       ← get_hot_page_latch_evidence(), detect_hot_page_latch_pattern() — D14
+    │   │                              PAGELATCH_EX/SH on user-database pages (not tempdb, not I/O latches)
     │   └── pg_maintenance.py       ← D12/D13 (PostgreSQL only): table bloat + vacuum lag + XID wraparound
     ├── ai/
     │   ├── client.py               ← Claude client (delegates to LLMClient)
@@ -428,11 +430,27 @@ DETECTOR PHASE (11 detectors run sequentially)
       │   sys.query_store_plan XML — TRY_CAST to XML, .exist() guard, .value() extract
       │   Fires when PlanAffectingConvert present AND executions ≥ 10 (last 7 days)
       │   Graceful: if Query Store not enabled → empty DataFrame, prints info message
+      ├─ Signal G — Sampled statistics quality (low-sample histogram anomaly):
+      │   sys.stats CROSS APPLY sys.dm_db_stats_properties
+      │   CROSS APPLY sys.dm_db_stats_histogram (requires SQL Server 2016 SP1 CU2+, KB3204804)
+      │   Fires when: sample_pct < 5% AND MAX(avg_range_rows) > MAX(equal_rows) × 2.0
+      │   AND table ≥ 100,000 rows AND step_count ≥ 5
+      │   Detects a DIFFERENT failure mode from Signal E: statistics may be recently updated
+      │   (modification_counter near zero) but structurally misleading because the sample
+      │   rate was too low to accurately represent the distinct value distribution.
+      │   Root cause: SQL Server scales EQ_ROWS by rows/rows_sampled but does NOT scale
+      │   DISTINCT_RANGE_ROWS — AVG_RANGE_ROWS inflates as tables grow organically.
+      │   Fix: UPDATE STATISTICS WITH FULLSCAN or PERSIST_SAMPLE_PERCENT. Auto-update
+      │   alone will NOT resolve this — it rebuilds at the same low sample rate.
+      │   EXISTS(dm_db_partition_stats) guard prevents assertion error on SQL Server 2016
+      │   SP1 CU2 with rowversion/string statistics (community-documented edge case).
+      │   Graceful: silently skipped on pre-2016 SP1 CU2 builds (Invalid object caught)
       ├─ True if ANY signal has rows
       └─ register_issue(issues, "query_intelligence", resource_df=qi_combined)
           qi_combined.attrs carries missing_index_count, plan_instability_count,
           top_resource_count, index_pressure_count, stale_stats_count,
-          implicit_convert_count so the AI prompt renders each signal section separately
+          implicit_convert_count, sampled_stats_count so the AI prompt renders
+          each signal section separately
   │
   ├─ DETECTOR 10 — get_tempdb_pressure_evidence()        [detectors/tempdb_pressure.py]
   │   ├─ Live-only — tempdb state is ephemeral (same pattern as D8)
@@ -455,6 +473,27 @@ DETECTOR PHASE (11 detectors run sequentially)
       ├─ Signal B: sys.dm_exec_requests WHERE wait_type IN ('PAGEIOLATCH_EX','PAGEIOLATCH_SH')
       │            AND database_id > 4 — >= 5 concurrent waiters
       └─ register_issue(issues, "io_saturation", resource_df=io_combined)
+  │
+  └─ DETECTOR 14 — get_hot_page_latch_evidence()         [detectors/hot_page_latch.py]
+      ├─ Live-only — sys.dm_os_waiting_tasks reflects current instant only
+      ├─ NOT D10 (tempdb PAGELATCH on '2:*'), NOT D11 (PAGEIOLATCH storage I/O):
+      │   this is PAGELATCH_EX/SH on user-database B-tree pages already in buffer pool
+      ├─ Two-step evidence collection:
+      │   Step 1: sys.dm_os_waiting_tasks JOIN sys.dm_exec_requests JOIN sys.dm_exec_sessions
+      │           WHERE wait_type IN ('PAGELATCH_EX','PAGELATCH_SH','PAGELATCH_UP')
+      │             AND wait_resource NOT LIKE '2:%'    -- excludes tempdb (D10)
+      │             AND database_id > 4                 -- excludes system databases
+      │             AND session_id > 50                 -- excludes system sessions
+      │             AND wait_duration_ms >= 100         -- HOT_PAGE_WAIT_MS_MIN
+      │   Step 2 (only when Step 1 has rows): aggregate by wait_resource, resolve to
+      │           object/index name via sys.dm_os_buffer_descriptors + sys.indexes
+      │           PARSENAME(REPLACE(wait_resource, ':', '.'), N) parses dbid:fileid:pageid
+      │           OBJECT_NAME(object_id, database_id) resolves cross-database
+      │           sys.indexes is current-DB scoped — index_name NULL for other-DB pages
+      ├─ Fires: any page with waiter_count >= HOT_PAGE_WAITER_THRESHOLD (3)
+      ├─ Evidence includes: wait_resource, database_name, object_name, index_name,
+      │   index_type_desc, page_type, waiter_count, max_wait_ms
+      └─ register_issue(issues, "hot_page_latch_contention", resource_df=hpl_combined)
 
 SUPPRESSION PHASE (Phase 1 — per issue, before any AI call)
   │
@@ -502,7 +541,7 @@ STORAGE PHASE
 
 ---
 
-## 4. The 11 Detectors
+## 4. The 14 Detectors
 
 | # | Name | Trigger | Evidence Source | Synthetic Job Name |
 |---|---|---|---|---|
@@ -514,11 +553,12 @@ STORAGE PHASE
 | 6 | CPU Saturation | Avg SQL CPU > 80% or max > 95% (≥5 samples) | `RING_BUFFER_SCHEDULER_MONITOR` | `CPU_PRESSURE` |
 | 7 | CDC Log Pressure | Stuck CDC scan or log write latency > 5ms | `sys.dm_cdc_log_scan_sessions` + `sys.dm_io_virtual_file_stats` | `CDC_LOG_SCAN` |
 | 8 | Long-Running Execution | Active session ≥ 30 min with severity score ≥ 3 | `sys.dm_exec_requests` + `sys.dm_exec_sessions` | `LONG_RUNNING_EXECUTION` |
-| 9 | Query Intelligence | Signal A: missing index (impact ≥ 100k, row count ≥ 1k, cardinality check via avg_rows_per_step), OR Signal B: plan instability (≥3 plans, ≥10× variance), OR Signal C: high-read queries (>50k avg reads/exec), OR Signal D: unused high-cost indexes on write-heavy tables, OR Signal E: stale statistics (mod_pct ≥ 10% AND >24h), OR Signal F: implicit type conversion in Query Store plan XML | `sys.dm_db_missing_index_*` + `sys.partitions` + `sys.stats` + `sys.dm_db_stats_properties` + `sys.dm_exec_query_stats` + `sys.query_store_*` (plan XML for Signal F) | `QUERY_INTELLIGENCE` |
+| 9 | Query Intelligence | Signal A: missing index (impact ≥ 100k, row count ≥ 1k, cardinality check via avg_rows_per_step), OR Signal B: plan instability (≥3 plans, ≥10× variance), OR Signal C: high-read queries (>50k avg reads/exec), OR Signal D: unused high-cost indexes on write-heavy tables, OR Signal E: stale statistics (mod_pct ≥ 10% AND >24h), OR Signal F: implicit type conversion in Query Store plan XML, OR Signal G: low-sample histogram anomaly (sample_pct < 5% AND avg_range_to_eq_ratio > 2.0x — statistics recently updated but structurally misleading; requires SQL Server 2016 SP1 CU2+) | `sys.dm_db_missing_index_*` + `sys.partitions` + `sys.stats` + `sys.dm_db_stats_properties` + `sys.dm_db_stats_histogram` + `sys.dm_exec_query_stats` + `sys.query_store_*` (plan XML for Signal F) | `QUERY_INTELLIGENCE` |
 | 10 | tempdb Pressure | Session ≥ 500MB spill (Signal A), OR version store ≥ 10GB (Signal A), OR ≥ 3 PAGELATCH waiters on alloc pages (Signal B), OR any data file ≥ 85% used (Signal C), OR session holding ≥ 100MB net (Signal D) | `sys.dm_db_session_space_usage` + `sys.dm_tran_version_store_space_usage` + `sys.dm_exec_requests` + `sys.dm_db_file_space_usage` + `tempdb.sys.database_files` | `TEMPDB_PRESSURE` |
 | 11 | Storage I/O Saturation | Data file read or write stall > 20ms avg per IO, OR ≥ 5 PAGEIOLATCH_EX/SH waiters on user database data pages | `sys.dm_io_virtual_file_stats` + `sys.dm_exec_requests` | `IO_SATURATION` |
-| 12 | Table Bloat (PostgreSQL) | dead_pct ≥ 20% AND table ≥ 50k rows AND ≥ 50MB AND ≥ 10k writes — MVCC dead tuple accumulation | `pg_stat_user_tables.n_dead_tup` | `TABLE_BLOAT` |
-| 13 | Vacuum Lag + XID Wraparound (PostgreSQL) | Sub-A: n_mod_since_analyze > 10% AND hours_since_analyze > 48h. Sub-B: age(relfrozenxid) > 500M XIDs (CRITICAL: > 1.5B) | `pg_stat_user_tables` + `pg_class.relfrozenxid` | `VACUUM_LAG` |
+| D14 | Hot Page Latch Contention (SQL Server) | ≥ 3 concurrent `PAGELATCH_EX`/`PAGELATCH_SH` waiters on the **same** user-database page (`wait_resource NOT LIKE '2:%'`, `database_id > 4`, `wait_duration_ms ≥ 100`). Resolves page to object/index name via `sys.dm_os_buffer_descriptors`. | `sys.dm_os_waiting_tasks` + `sys.dm_exec_requests` + `sys.dm_os_buffer_descriptors` + `sys.indexes` | `HOT_PAGE_LATCH` |
+| D12 | Table Bloat **(PostgreSQL only)** | dead_pct ≥ 20% AND table ≥ 50k rows AND ≥ 50MB AND ≥ 10k writes — MVCC dead tuple accumulation | `pg_stat_user_tables.n_dead_tup` | `TABLE_BLOAT` |
+| D13 | Vacuum Lag + XID Wraparound **(PostgreSQL only)** | Sub-A: n_mod_since_analyze > 10% AND hours_since_analyze > 48h. Sub-B: age(relfrozenxid) > 500M XIDs (CRITICAL: > 1.5B) | `pg_stat_user_tables` + `pg_class.relfrozenxid` | `VACUUM_LAG` |
 
 ### Detector 3 — Trending Jobs: the slope calculation
 
@@ -541,11 +581,13 @@ A session running for 90 minutes alone scores 3 (WARNING). A backup running for 
 | `SOS_SCHEDULER_YIELD` | Thread gave up CPU quantum — scheduler overloaded | D6 (CPU) |
 | `WRITELOG` | Session waiting for log write to complete | D7 (CDC) or heavy DML |
 | `CXCONSUMER` | Parallel query thread waiting — often downstream of CDC stall | D7 (cascade) |
+| `PAGELATCH_EX/SH` | Exclusive/shared latch on an in-memory page — multiple threads competing for same B-tree page | D10 Signal B (tempdb `2:*` pages) · D14 (user-database pages) |
+| `PAGEIOLATCH_EX/SH` | Waiting for a page to load from disk into buffer pool | D11 Signal B (user database data pages) |
 | `ASYNC_NETWORK_IO` | Client not consuming results fast enough — server not at fault | D8: BENIGN (zero score) |
 
 **Key diagnostic rule:** `cpu_time << elapsed_time` with no blocking = memory starvation (D5). `cpu_time ≈ elapsed_time` = genuinely doing work (D6 or query tuning). This distinction is baked into the AI prompt's diagnostic rules.
 
-### Detector 9 — Query Intelligence: six signals (v3.9.0)
+### Detector 9 — Query Intelligence: seven signals (v3.9.0 + Signal G)
 
 Detector 9 answers a different question from the other detectors: not "what is failing right now" but "what structural problems are causing these failures to recur."
 
@@ -561,7 +603,19 @@ Detector 9 answers a different question from the other detectors: not "what is f
 - Signal E: stale statistics — `modification_counter ≥ 10%` of rows AND not updated in 24h AND table ≥ 10,000 rows. Stale stats cause wrong cardinality → wrong join order → wrong memory grants.
 - Signal F: implicit type conversion — `sys.query_store_plan` XML parsed for `PlanAffectingConvert` warnings using TRY_CAST + .exist() guard + .value() extract. These force full table scans and cannot be fixed by adding an index.
 
-If Query Store is not enabled, Signals B and F return empty — D9 still fires on Signals A, C, D, or E alone.
+**Signal G — Sampled statistics quality (low-sample histogram anomaly):**
+- Detects statistics that are **recently updated but structurally misleading** — a distinct failure mode from Signal E (stale statistics). Signal E fires when data changed and statistics were not updated (`modification_counter` high). Signal G fires when statistics were updated recently but the **sample rate was too low** to accurately represent the distinct value distribution — `modification_counter` may be zero and Signal G still fires.
+- Root cause: SQL Server scales `EQ_ROWS` (point estimate frequency) by `rows/rows_sampled` during sampled statistics generation, but does **not** scale `DISTINCT_RANGE_ROWS`. Since `AVG_RANGE_ROWS = RANGE_ROWS / DISTINCT_RANGE_ROWS`, the numerator is scaled but the denominator is not — `AVG_RANGE_ROWS` inflates progressively as tables grow organically and effective sampling rates fall.
+- Detection query: `sys.stats` CROSS APPLY `sys.dm_db_stats_properties` CROSS APPLY `sys.dm_db_stats_histogram`, aggregating `MAX(average_range_rows)` and `MAX(equal_rows)` per statistics object. Fires when `sample_pct < 5%` AND `max_avg_range_rows > max_equal_rows × 2.0` AND `table ≥ 100,000 rows` AND `step_count ≥ 5`.
+- The ratio threshold of 2.0 was validated: this is a high-risk anomaly, not a mathematically impossible event. Some legitimate distributions can produce ratios > 2×; FULLSCAN and re-evaluation is the correct next step, not an automatic alarm. Ratio interpretation: 2–5× elevated risk; 5–10× high risk; >10× very high risk — plans almost certainly degraded.
+- Fix path: `UPDATE STATISTICS <table> <stats_name> WITH FULLSCAN` — or `WITH SAMPLE 20 PERCENT, PERSIST_SAMPLE_PERCENT = ON` when FULLSCAN is not operationally feasible. **Auto-update alone will NOT fix Signal G** — it rebuilds at the same low sample rate.
+- `EXISTS(sys.dm_db_partition_stats WHERE row_count > 0)` guard is required to prevent an assertion error documented in community reports on SQL Server 2016 SP1 CU2 and SQL Server 2017 early builds when `sys.dm_db_stats_histogram` is queried on statistics with `rowversion` or certain string types.
+- Availability: `sys.dm_db_stats_histogram` requires **SQL Server 2016 SP1 CU2+** (KB3204804). Silently skipped on earlier builds (Invalid object name caught). Same permissions as Signal E: `SELECT` on statistics columns, or `db_owner`/`db_ddladmin`/`sysadmin`.
+- New runbook added to knowledge base: `Query Intelligence — Signal G: Low-Sample Histogram Anomaly (Structurally Misleading Statistics)` — includes ratio interpretation table, the explicit Signal E vs Signal G distinction, and the `PERSIST_SAMPLE_PERCENT` option.
+
+Thresholds for Signal G: `SAMPLED_STATS_MIN_ROWS = 100,000` · `SAMPLED_STATS_MAX_SAMPLE_PCT = 5.0%` · `SAMPLED_STATS_AVG_RANGE_RATIO = 2.0` · `SAMPLED_STATS_MIN_STEPS = 5`
+
+If Query Store is not enabled, Signals B and F return empty — D9 still fires on Signals A, C, D, E, or G alone.
 
 ### Detector 10 — tempdb Pressure: four signals
 
@@ -597,7 +651,33 @@ Detector 11 fires when the underlying storage for SQL Server data files is satur
 - ≥ 5 sessions simultaneously waiting on PAGEIOLATCH_EX or PAGEIOLATCH_SH on user database data pages
 - Live confirmation that storage pressure is active right now, not just historically
 
-**What it does not duplicate:** D7 (log files under CDC pressure) vs D11 (data files, all databases). D10 (PAGELATCH on tempdb alloc pages `2:*`) vs D11 (PAGEIOLATCH on user data pages, `database_id > 4`). D11 is live-only.
+**What it does not duplicate:** D7 (log files under CDC pressure) vs D11 (data files, all databases). D10 (PAGELATCH on tempdb alloc pages `2:*`) vs D11 (PAGEIOLATCH on user data pages, `database_id > 4`). D14 (PAGELATCH on user-database B-tree pages already in buffer pool) vs D11 (PAGEIOLATCH — pages being loaded from disk). D11 is live-only.
+
+### Detector 14 — Hot Page / Last-Page Insert Latch Contention (SQL Server only)
+
+Detector 14 fires when multiple threads compete for an exclusive in-memory page latch (`PAGELATCH_EX`) on the same user-database B-tree page — the classic "last-page insert" pattern on clustered indexes with a sequentially increasing key (IDENTITY, datetime, sequential GUID). On systems with 16+ CPU cores, throughput plateaus or drops as concurrency increases rather than scaling.
+
+**Critical three-way distinction — PAGELATCH vs PAGEIOLATCH:**
+
+| Wait prefix | What it means | Root cause | Fix | Detector |
+|---|---|---|---|---|
+| `PAGELATCH_*` on `'2:*'` | In-memory tempdb allocation page contention | Too few tempdb files | Add tempdb data files (1 per CPU core, up to 8) | D10 Signal B |
+| `PAGELATCH_*` on user DB pages | In-memory B-tree page contention (hot page) | Sequential key clustered index | Schema redesign: hash partitioning, non-sequential keys | **D14** |
+| `PAGEIOLATCH_*` | Pages being loaded from disk | Storage I/O saturation | Faster disk, SAN tuning | D11 Signal B |
+
+**Signal A — concurrent PAGELATCH waiters on same user-database page:**
+- Source: `sys.dm_os_waiting_tasks` (task-level, more accurate than `sys.dm_exec_requests` for waiter counts on a single page — captures individual parallel thread waiters)
+- Fires: ≥ `HOT_PAGE_WAITER_THRESHOLD` (3) sessions on the same `wait_resource` page
+- `wait_resource NOT LIKE '2:%'` — excludes tempdb. `database_id > 4` — excludes system databases. `wait_duration_ms ≥ 100` — excludes transient latches.
+- Page resolved to object and index name via `sys.dm_os_buffer_descriptors` + `OBJECT_NAME(object_id, database_id)` (two-argument form resolves cross-database). `sys.indexes` is current-DB scoped — `index_name` may be NULL for pages in other databases; `object_name` still resolves correctly.
+
+**Fix paths (in order of effectiveness):**
+1. Hash partitioning with computed column (`ABS(id % N) PERSISTED`) — distributes inserts across N hot pages; 300% throughput improvement documented by Microsoft
+2. `NEWSEQUENTIALID()` for UUID keys — inserts distribute across B-tree (**not** `NEWID()` — random GUIDs cause fragmentation and are worse)
+3. Table partitioning by date/range — each partition has its own rightmost page
+4. Fill factor reduction (70–80%) — partial relief only; does not eliminate the bottleneck
+
+**What it does not duplicate:** D2 (`LCK_M_*` logical transaction locks — different wait type, different cause, different fix). D10 (PAGELATCH on tempdb `2:*` pages). D11 (PAGEIOLATCH — pages loading from disk). D14 is live-only.
 
 ### Time-bounded blocking: why it matters
 
@@ -740,7 +820,8 @@ API_CALL OK | provider=anthropic | model=claude-sonnet-4-20250514
                        Signal C (top resource queries by logical reads),
                        Signal D (unused high-cost indexes, confidence score),
                        Signal E (stale statistics: mod_pct, hours_since_update, no_recompute),
-                       Signal F (implicit conversion: query_id, convert_issue, executions)
+                       Signal F (implicit conversion: query_id, convert_issue, executions),
+                       Signal G (sampled stats quality: table, stats_name, sample_pct, avg_range_to_eq_ratio)
    tempdb_pressure:   Signal A (spill sessions, version_store_mb),
                        Signal B (PAGELATCH waiters on '2:*'),
                        Signal C (file capacity: pct_used, free_mb, error 1101/1105 risk),
@@ -773,6 +854,7 @@ ISSUE_TYPE_TO_RUNBOOK_TYPE = {
     "query_intelligence":       ["query_performance", "io_performance"],  # D9
     "tempdb_pressure":          ["tempdb_pressure", "io_performance"],     # D10
     "io_saturation":            "io_performance",                           # D11
+    "hot_page_latch_contention": "hot_page_latch_contention",              # D14 SQL Server
 }
 
 # PostgreSQL runbook mapping (engine=postgresql path)
@@ -882,7 +964,7 @@ All `snapshot_time` columns are stored in UTC using `datetime.now(timezone.utc)`
 
 ## 10. Knowledge Base — setup_knowledge_base.py
 
-Run once to load 31 runbooks into PostgreSQL with semantic vector embeddings.
+Run once to load 33 runbooks into PostgreSQL with semantic vector embeddings.
 
 ```bash
 python setup_knowledge_base.py           # initial load
@@ -891,7 +973,7 @@ python setup_knowledge_base.py --force   # drop and rebuild
 
 Embeds each runbook using `all-MiniLM-L6-v2` (384 dimensions, ~90MB download on first run). Retrieval uses pgvector cosine similarity. Minimum similarity threshold: **0.40** — if no runbook scores above this, no runbook is sent to the AI. A wrong runbook is worse than no runbook.
 
-### Runbook categories (31 runbooks — 20 SQL Server, 8 PostgreSQL, 3 PostgreSQL compound)
+### Runbook categories (33 runbooks — 22 SQL Server, 8 PostgreSQL, 3 PostgreSQL compound)
 
 **Single-signal runbooks** retrieve by vector similarity against the issue description.
 **Compound runbooks** (marked †) are promoted deterministically when the correlation engine
@@ -908,6 +990,7 @@ signals together mean X" guidance alongside the individual-signal runbooks.
 | `query_performance` | Query Intelligence — Missing Index Signal A: Cardinality and Small Table Rules |
 | `query_performance` | Query Intelligence — Signal E: Stale Statistics Causing Plan Regressions |
 | `query_performance` | Query Intelligence — Signal F: Implicit Type Conversion Blocking Index Seeks |
+| `query_performance` | Query Intelligence — Signal G: Low-Sample Histogram Anomaly (Structurally Misleading Statistics) |
 | `query_performance` | Query Plan Regression — Plan ID Changed, Duration Spiked |
 | `query_performance` | Parameter Sniffing — Multiple Plan Variants |
 | `query_performance` | Batch Validation Slows with Historical Data Growth |
@@ -923,6 +1006,7 @@ signals together mean X" guidance alongside the individual-signal runbooks.
 | `long_running_execution` | Long-Running Execution — High-Risk Active Session Triage |
 | `tempdb_pressure` | tempdb Pressure — Spills, Version Store, Allocation Contention, File Capacity, and Growth |
 | `io_performance` | Storage I/O Saturation — Data File Stall and PAGEIOLATCH Pressure |
+| `hot_page_latch_contention` | Hot Page / Last-Page Insert Latch Contention — PAGELATCH_EX on User Database Pages |
 | **PostgreSQL runbooks** | |
 | `wal_replication` | WAL Replication Lag — Replica Behind and Inactive Slot Risk |
 | `wal_replication` † | WAL Replication Lag Driven by Table Bloat — VACUUM Before Tuning Replication |
@@ -1069,7 +1153,7 @@ psql -U opsinsights_admin -d opsinsights_kb -f database/postgresql/002_fix_monit
 psql -U opsinsights_admin -d opsinsights_kb -f database/postgresql/003_add_postgresql_snapshot_columns.sql
 psql -U opsinsights_admin -d opsinsights_kb -f database/postgresql/004_create_snapshot_replication_lag.sql
 
-# Step 3 — load 31 runbooks
+# Step 3 — load 33 runbooks
 python setup_knowledge_base.py
 
 # Or let preflight handle steps 2-3 automatically:
@@ -1260,7 +1344,7 @@ See `docs/TESTING.md` for the full per-file breakdown, keyword filter usage, and
 |---|---|
 | `detect_issues.py` | **Main entry point.** All functions are thin proxy wrappers delegating to the package. Orchestration: `_run_analysis_loop()`, `_run_demo_mode()`, `_run_date_range()`, `main()` |
 | `AI_SQL_Analyzer.config.settings` | `_require_env(name, purpose)` — startup secret validation using `os.environ`; `load_runtime_config()` — builds `RuntimeConfig` dataclass including `db_auth_mode`, `db_aad_mode` |
-| `AI_SQL_Analyzer.config.constants` | `ISSUE_TYPE_TO_RUNBOOK_TYPE` — 9-entry mapping dict |
+| `AI_SQL_Analyzer.config.constants` | `ISSUE_TYPE_TO_RUNBOOK_TYPE` — 10-entry mapping dict |
 | `AI_SQL_Analyzer.data_sources.connections` | `connect_to_sql_server(db_password)` — supports `sql`/`windows`/`azuread` auth modes; `_reject_sa()` — hard-blocks sa at connection time; `connect_postgres(pg_password)` — SSL auto-enforced for remote hosts |
 | `AI_SQL_Analyzer.data_sources.sqlserver_live` | `get_blocking_and_lock_evidence(...)`, `get_deadlock_evidence(...)`, `get_memory_pressure_evidence(...)`, `get_cpu_pressure_evidence(...)`, `get_cdc_log_pressure_evidence(...)`, `get_cross_database_pressure(...)`, `get_long_running_execution_evidence(...)`, `get_query_context(job_name, ...)`, `is_sql_server(...)`, `is_sql_server_with_cdc_enabled(...)` |
 | `AI_SQL_Analyzer.data_sources.sqlserver_snapshots` | `get_blocking_evidence_historical(...)`, `get_deadlock_evidence_historical(...)`, `get_memory_pressure_evidence_historical(...)`, `get_cpu_pressure_evidence_historical(...)`, `get_cdc_log_pressure_evidence_historical(...)` |
@@ -1270,9 +1354,10 @@ See `docs/TESTING.md` for the full per-file breakdown, keyword filter usage, and
 | `AI_SQL_Analyzer.detectors.resources` | `detect_memory_pressure_pattern(memory_df)` — D5; `detect_cpu_pressure_pattern(cpu_df)` — D6 |
 | `AI_SQL_Analyzer.detectors.cdc` | `detect_cdc_log_pressure_pattern(cdc_df)` — D7 |
 | `AI_SQL_Analyzer.detectors.long_running` | `detect_long_running_execution_pattern(lr_df)` — D8; `_score_session(row)` → (score, severity, reason_flags) |
-| `AI_SQL_Analyzer.detectors.query_intelligence` | `get_query_intelligence_evidence(db_password)` → dict with keys missing_indexes/plan_instability/top_resource/index_pressure/stale_stats/implicit_conversions; `detect_query_intelligence_pattern(missing_idx_df, plan_instability_df, top_resource_df, index_pressure_df, stale_stats_df, implicit_convert_df)` — D9 Signals A–F; `build_query_intelligence_description(...)` — 6-signal description builder. Constants: `MISSING_INDEX_IMPACT_THRESHOLD=100_000`, `MIN_TABLE_ROWS_FOR_INDEX=1_000`, `STALE_STATS_MOD_PCT_THRESHOLD=10.0`, `STALE_STATS_HOURS_THRESHOLD=24`, `MIN_IMPLICIT_CONVERT_EXECUTIONS=10` |
+| `AI_SQL_Analyzer.detectors.query_intelligence` | `get_query_intelligence_evidence(db_password)` → dict with keys missing_indexes/plan_instability/top_resource/index_pressure/stale_stats/implicit_conversions/sampled_stats_quality; `detect_query_intelligence_pattern(missing_idx_df, plan_instability_df, top_resource_df, index_pressure_df, stale_stats_df, implicit_convert_df, sampled_stats_quality_df)` — D9 Signals A–G (all parameters after the first three are backward-compatible defaults=None); `build_query_intelligence_description(...)` — 7-signal description builder. Constants: `MISSING_INDEX_IMPACT_THRESHOLD=100_000`, `MIN_TABLE_ROWS_FOR_INDEX=1_000`, `STALE_STATS_MOD_PCT_THRESHOLD=10.0`, `STALE_STATS_HOURS_THRESHOLD=24`, `MIN_IMPLICIT_CONVERT_EXECUTIONS=10`, `SAMPLED_STATS_MIN_ROWS=100_000`, `SAMPLED_STATS_MAX_SAMPLE_PCT=5.0`, `SAMPLED_STATS_AVG_RANGE_RATIO=2.0`, `SAMPLED_STATS_MIN_STEPS=5` |
 | `AI_SQL_Analyzer.detectors.tempdb_pressure` | `get_tempdb_pressure_evidence(db_password)` → dict with keys session_usage/page_latches/file_space/net_growth; `detect_tempdb_pressure_pattern(session_usage_df, pagelatch_df, file_space_df, net_growth_df)` — D10 Signals A/B/C/D; `build_tempdb_pressure_description(...)` — 4-signal description builder. Constants: `SESSION_TEMPDB_MB_THRESHOLD=500`, `VERSION_STORE_MB_CRITICAL=10_000`, `PAGELATCH_WAITER_THRESHOLD=3`, `TEMPDB_FILE_PCT_CRITICAL=85`, `NET_GROWTH_MB_THRESHOLD=100` |
 | `AI_SQL_Analyzer.detectors.io_saturation` | `get_io_saturation_evidence(db_password)` → dict with keys file_stats/page_latches; `detect_io_saturation_pattern(file_stats_df, pageiolatch_df)` — D11 Signals A/B; `build_io_saturation_description(...)` — uses `worst.get('database_name') or worst.get('db_name', '?')` for dual-engine compatibility. Constants: `READ_STALL_MS_THRESHOLD=20`, `WRITE_STALL_MS_THRESHOLD=20`, `PAGEIOLATCH_WAITER_THRESHOLD=5`, `MIN_IO_COUNT=100` |
+| `AI_SQL_Analyzer.detectors.hot_page_latch` | `get_hot_page_latch_evidence(db_password)` → dict with keys hot_pages/waiters; `detect_hot_page_latch_pattern(hot_page_df)` — D14; `build_hot_page_latch_description(hot_page_df, waiters_df)`. Constants: `HOT_PAGE_WAITER_THRESHOLD=3`, `HOT_PAGE_WAIT_MS_MIN=100`. Note: `sys.indexes` is current-DB scoped — `index_name` NULL for pages in other databases; `OBJECT_NAME(object_id, database_id)` two-arg form resolves `object_name` cross-database correctly. |
 | `AI_SQL_Analyzer.persistence.storage` | **Group A.** `extract_json_object(text)` — pure JSON parser; `_validate_ai_response(result)` — schema enforcement, confidence normalisation; `_get_severity_score(issue)` — D8 severity extractor; `store_incident(...)` — INSERT public.incidents (Neon PG); `_record_alert_quality(...)` — INSERT public.alert_quality (Neon PG); `validate_schema(...)` — validates Neon PG schema |
 | `AI_SQL_Analyzer.knowledge_base.incident_memory` | **Group B.** `fetch_recent_incidents_for_job(job_name, ...)` — DB read, cross-incident memory; `summarize_job_memory(job_name, df, lookback_days)` — pure, formats history for prompt; `summarize_this_run(issues)` — pure, formats run context |
 | `AI_SQL_Analyzer.quality.suppression` | `should_suppress(issue, recent_incidents)` → (bool, reason_str) — 4 rules, pure function, no DB calls |
@@ -1330,7 +1415,7 @@ separately because PostgreSQL system views are structurally different from SQL S
 
 | Connection | Used for | Credentials |
 |---|---|---|
-| Monitored target | Read-only evidence collection (all 13 detectors) | `opsinsights_monitor` with `pg_monitor` role |
+| Monitored target | Read-only evidence collection (all 11 detectors) | `opsinsights_monitor` with `pg_monitor` role |
 | Neon repository | Write incidents, read runbooks, store snapshots | `opsinsights_ro` (read), `opsinsights_admin` (write) |
 
 The monitored target connection is **never** used for writes. The `pg_monitor` role
@@ -1400,6 +1485,6 @@ and table health (top 20 tables by dead tuple count — enables D12/D13 historic
 
 ---
 
-*477 tests · 11 SQL Server detectors · 13 PostgreSQL detectors · 31 runbooks · dual-engine · provider-agnostic AI · alert quality measured*  
+*477 tests · 12 SQL Server detectors · 11 PostgreSQL detectors · 33 runbooks · dual-engine · provider-agnostic AI · alert quality measured*  
 *Entry point: `python detect_issues.py --help`*  
 *Executive overview: `docs/AI_SQL_Analyzer_README.docx`*

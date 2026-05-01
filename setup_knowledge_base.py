@@ -469,6 +469,109 @@ Escalation:
   but could not due to the conversion. This is the highest-impact case.
 """},
 
+        # ── query_performance (Signal G — sampled statistics quality) ──────────
+        {
+            "title": "Query Intelligence — Signal G: Low-Sample Histogram Anomaly (Structurally Misleading Statistics)",
+            "issue_type": "query_performance",
+            "content": """
+Signal fingerprint (Detector 9 — Signal G):
+- issue_type = query_intelligence (SQL Server D9)
+- Signal G fires: sys.dm_db_stats_histogram CROSS APPLY sys.dm_db_stats_properties
+  reveals statistics with sample_pct < 5% AND avg_range_to_eq_ratio > 2.0x
+  AND table >= 100,000 rows AND step_count >= 5
+- Requires SQL Server 2016 SP1 CU2+ (sys.dm_db_stats_histogram added in KB3204804)
+- Signal G is INDEPENDENT of Signal E (stale statistics):
+  modification_counter may be low (recently updated) but estimates are still wrong
+
+CRITICAL DISTINCTION — Signal G vs Signal E:
+  Signal E: data changed, statistics not updated → modification_counter high.
+            Fix: auto-update will eventually trigger, or manual update.
+  Signal G: statistics recently updated, but sample rate was too low to accurately
+            represent the distinct distribution → modification_counter may be ZERO.
+            This statistic can be current and still produce wrong estimates.
+            Fix: UPDATE STATISTICS WITH FULLSCAN — auto-update alone will NOT fix it.
+            The next auto-update will rebuild at the same low sample rate.
+
+Root cause (from asymmetric extrapolation behaviour):
+  SQL Server scales EQ_ROWS (point estimate frequency) by rows/rows_sampled
+  during sampled statistics generation. DISTINCT_RANGE_ROWS (how many distinct
+  values exist between histogram steps) receives NO equivalent scaling.
+  Since AVG_RANGE_ROWS = RANGE_ROWS / DISTINCT_RANGE_ROWS, and the numerator
+  is scaled but the denominator is not, AVG_RANGE_ROWS inflates progressively
+  as tables grow and effective sampling rates fall.
+
+  This affects organically grown, production tables more severely than
+  bulk-loaded or synthetic data because physical page fragmentation from years
+  of interleaved inserts destroys the locality that allows SQL Server to infer
+  run-length from physical data layout.
+
+Interpreting avg_range_to_eq_ratio:
+  This is MAX(average_range_rows) / MAX(equal_rows) across histogram steps.
+  equal_rows = estimated rows matching the boundary value (point estimate).
+  average_range_rows = estimated average rows per distinct value in ranges.
+  When average_range_rows materially exceeds equal_rows, the range estimates
+  are inflated relative to point estimates — a high-risk anomaly, not a
+  mathematical impossibility (some distributions can legitimately produce
+  ratios > 2x, so FULLSCAN and re-evaluation is the correct next step).
+
+  Ratio interpretation:
+  2-5x:   Elevated risk — worth investigating and considering FULLSCAN
+  5-10x:  High risk — plan degradation likely for queries with range predicates
+  >10x:   Very high risk — statistics are producing materially wrong estimates
+
+Consequences for query optimization:
+  Inflated AVG_RANGE_ROWS directly affects:
+  - Range predicate cardinality estimates (WHERE date >= X AND date < Y)
+  - Join algorithm selection (nested loops vs hash join thresholds)
+  - Memory grants (grants sized to inflated row estimates → excessive or spilling)
+  - Parallelism decisions
+
+Queries most affected:
+  Queries with range predicates on the affected column, including:
+  - Date range filters (WHERE created_date BETWEEN @start AND @end)
+  - Parent-child relationships (WHERE parent_id = @id — if parent_id is a range)
+  - Soft-delete patterns with status columns and date combinations
+
+Fix sequence:
+1. Confirm the anomaly is real by checking sample_pct from the evidence.
+   If sample_pct < 1%: high confidence the anomaly is caused by asymmetric sampling.
+   If sample_pct 1-5%: likely affected on tables > 10M rows.
+
+2. Run FULLSCAN on the specific statistics object:
+   UPDATE STATISTICS <schema>.<table> <stats_name> WITH FULLSCAN;
+   This rebuilds the histogram reading every row — eliminates sampling asymmetry.
+   More I/O intensive but accurate. Schedule during low-traffic window for large tables.
+
+3. For the table as a whole (all statistics):
+   UPDATE STATISTICS <schema>.<table> WITH FULLSCAN;
+   Use when multiple statistics objects on the same table show anomalies.
+
+4. If FULLSCAN is not operationally feasible, increase sample rate:
+   UPDATE STATISTICS <schema>.<table> <stats_name> WITH SAMPLE 20 PERCENT;
+   This reduces (but does not eliminate) the asymmetry. Not as accurate as FULLSCAN.
+   Persist the higher rate: WITH SAMPLE 20 PERCENT, PERSIST_SAMPLE_PERCENT = ON
+   (PERSIST_SAMPLE_PERCENT available SQL Server 2016 SP1+)
+
+5. Monitor avg_range_to_eq_ratio after rebuild to confirm improvement.
+   Signal G should not fire for this statistics object after a FULLSCAN rebuild.
+
+DO NOT rely on auto-update statistics to fix Signal G:
+  Auto-update will rebuild statistics at the same default sample rate.
+  On a table with 10M+ rows, the default sample rate may be 1-3%.
+  The anomaly will recur on the next auto-update at that rate.
+  Only FULLSCAN or a persistent higher sample rate resolves the root cause.
+
+Escalation:
+- avg_range_to_eq_ratio > 10x on a table receiving range predicate queries:
+  immediate FULLSCAN required — plans are likely already degraded.
+- Same statistics object fires Signal G repeatedly after FULLSCAN:
+  Check if NORECOMPUTE is set (no_recompute = True in evidence).
+  If yes: manual FULLSCAN rebuild required on each statistics maintenance cycle.
+- Multiple statistics objects on the same table show anomalies:
+  Table has grown organically and the entire statistics profile needs FULLSCAN.
+  Consider scheduling regular FULLSCAN maintenance for this table specifically.
+"""},
+
         # ── query_performance (plan regression) ──────────────────────────────
         {
             "title": "Query Plan Regression — Plan ID Changed, Duration Spiked",
@@ -534,6 +637,116 @@ Recommended actions:
 3. For multi-tenant systems: add tenant-specific filtered statistics.
 4. Force the plan that works for the majority of inputs via Query Store.
 """
+        },
+
+        # ── hot_page_latch_contention ─────────────────────────────────────────
+        {
+            "title": "Hot Page / Last-Page Insert Latch Contention — PAGELATCH_EX on User Database Pages",
+            "issue_type": "hot_page_latch_contention",
+            "content": """
+Signal fingerprint (Detector 14 — hot_page_latch_contention):
+- wait_type IN ('PAGELATCH_EX', 'PAGELATCH_SH') in sys.dm_os_waiting_tasks
+- wait_resource NOT LIKE '2:%' (user database pages, NOT tempdb — that is D10)
+- database_id > 4 (user databases only, not system databases)
+- >= 3 concurrent waiters on the SAME wait_resource page
+- wait_resource resolves to a clustered index leaf page on a high-insert table
+- Throughput plateaus or drops as CPU core count increases
+- CPU utilisation is moderate despite low transactions/sec
+
+CRITICAL DISTINCTION — Three different PAGELATCH/PAGEIOLATCH scenarios:
+  D10 Signal B: PAGELATCH on tempdb allocation pages (wait_resource '2:*')
+                Fix: add tempdb data files (1 per CPU core, up to 8)
+  D11 Signal B: PAGEIOLATCH on user data pages (pages loading from disk)
+                Fix: storage I/O — faster disk, SAN tuning, index optimisation
+  THIS DETECTOR: PAGELATCH on user database B-tree pages (in buffer pool)
+                Fix: schema redesign — hash partitioning, non-sequential keys
+
+Root cause — last-page insert contention:
+When a clustered index has a sequentially increasing leading key (IDENTITY
+column, datetime, sequential GUID), every INSERT must go to the rightmost
+leaf page. SQL Server requires an exclusive PAGELATCH_EX to modify a page.
+On systems with 16+ CPU cores, all insert threads queue for the same page
+latch, serialising all inserts through a single bottleneck. Throughput
+decreases as concurrency increases — the inverse of the expected scaling.
+
+Microsoft documentation ("Diagnose and Resolve Latch Contention on SQL Server")
+shows 300% throughput improvement after applying hash partitioning to this
+scenario.
+
+Reading the evidence:
+- object_name and index_name identify the hot table and index
+- index_type_desc = 'CLUSTERED' + page_type = 'DATA_PAGE' confirms leaf-level
+  last-page insert contention (most common pattern)
+- index_type_desc = 'NONCLUSTERED' + leaf page: non-clustered index hot page —
+  same root cause, secondary index on sequential column
+- Non-leaf pages (page_type = 'INDEX_PAGE'): B-tree root/intermediate node
+  contention — heavier workload, consider superlatches (SQL 2005+, 32+ CPUs)
+- waiter_count shows degree of contention. >= 8 is severe on most hardware.
+- max_wait_ms > 100ms per latch is the critical threshold.
+
+Fix paths (ordered by effectiveness — AI should recommend based on evidence):
+
+FIX 1 — Hash Partitioning with Computed Column (most effective)
+Add a computed partition column that distributes rows round-robin across N
+buckets. Each partition has its own rightmost page, eliminating the single
+hot page.
+  ALTER TABLE dbo.Orders ADD partition_id AS ABS(order_id % 8) PERSISTED;
+  CREATE CLUSTERED INDEX CIX_Orders_Part ON dbo.Orders (partition_id, order_id);
+Tradeoff: range queries on order_id now scan all partitions. Use only when
+INSERT throughput is the primary concern.
+
+FIX 2 — Non-Sequential Primary Key (NEWSEQUENTIALID)
+Replace IDENTITY with NEWSEQUENTIALID() for UUID primary keys. Inserts
+distribute across the B-tree instead of always targeting the rightmost page.
+  ALTER TABLE dbo.Sessions ALTER COLUMN session_id UNIQUEIDENTIFIER
+      NOT NULL DEFAULT NEWSEQUENTIALID();
+Note: NEWID() (random GUIDs) is worse — causes severe page fragmentation.
+Use NEWSEQUENTIALID() which increases monotonically per server restart.
+
+FIX 3 — Table Partitioning by Date/Range
+If the table already has a date key, partition by month or week. Each
+partition range has its own rightmost page, distributing the insert hotspot.
+  CREATE PARTITION FUNCTION PF_OrderDate (datetime) AS RANGE RIGHT
+      FOR VALUES ('2024-01-01', '2024-02-01', ...);
+
+FIX 4 — Reduce Fill Factor (partial relief only)
+Lowering fill factor from 100% to 70-80% increases free space per page,
+causing page splits sooner, which distributes inserts across more pages.
+  ALTER INDEX CIX_Orders ON dbo.Orders REBUILD WITH (FILLFACTOR = 80);
+This reduces peak contention but does not eliminate it — the same rightmost
+page is still the target. Schedule regular index rebuilds to maintain effect.
+
+FIX 5 — Batching Inserts (application-level)
+Instead of one INSERT per row, accumulate rows in a staging table and INSERT
+in batches via a merge or bulk operation. Reduces latch acquisition frequency.
+Tradeoff: introduces latency between row creation and availability.
+
+Investigation steps:
+1. Confirm from evidence: object_name, index_name, index_type_desc, page_type
+   — this identifies which table and index is the hotspot.
+2. Check the clustered index key: is it IDENTITY, datetime, or sequential?
+   SELECT c.name, c.column_id, ty.name AS type_name, c.is_identity
+   FROM sys.index_columns ic
+   JOIN sys.columns c ON ic.object_id = c.object_id AND ic.column_id = c.column_id
+   JOIN sys.types ty ON c.user_type_id = ty.user_type_id
+   WHERE ic.object_id = OBJECT_ID('<table>') AND ic.index_id = 1
+   ORDER BY ic.key_ordinal;
+3. Check current INSERT rate on the table:
+   SELECT SUM(user_inserts) AS total_inserts
+   FROM sys.dm_db_index_usage_stats
+   WHERE object_id = OBJECT_ID('<table>');
+4. Check fill factor and fragmentation:
+   SELECT avg_fragmentation_in_percent, avg_page_space_used_in_percent
+   FROM sys.dm_db_index_physical_stats(DB_ID(), OBJECT_ID('<table>'), 1, NULL, 'DETAILED');
+
+Escalation:
+- waiter_count >= 8 sustained: throughput critically bottlenecked — schema
+  change is required, no DBA-only fix is available. Escalate to dev team.
+- Fix 1 or Fix 2 requires application downtime for schema change: schedule
+  maintenance window. Interim: Fix 4 (fill factor) provides partial relief.
+- Non-leaf page contention (page_type = INDEX_PAGE): engage Microsoft PSS —
+  may require superlatches tuning or index depth reduction.
+""",
         },
 
         # ── io_performance ────────────────────────────────────────────────────
@@ -824,6 +1037,37 @@ Recommended actions:
 Escalation:
 - avg_sql_cpu_pct > 90% sustained > 15 minutes: immediate escalation.
 - Multiple jobs SLA-breached simultaneously: server-level incident.
+
+ADVANCED HYPOTHESIS — Spinlock Contention (when no query-level cause is found):
+If the above investigation finds no high-CPU query, no plan regression, and no
+parallelism issue — yet CPU is high and throughput is diverging (CPU increases
+while transactions/sec plateaus or drops) — consider spinlock contention.
+
+Spinlocks are internal lightweight locks protecting SQL Server data structures.
+Unlike PAGELATCH or LCK_M_*, spinlock contention does NOT appear in
+sys.dm_os_wait_stats as a named wait. It appears as high CPU with
+SOS_SCHEDULER_YIELD as the dominant wait — threads spinning in a loop.
+
+Check with sys.dm_os_spinlock_stats (requires VIEW SERVER STATE):
+  SELECT TOP 10 name, collisions, spins, spins_per_collision, backoffs
+  FROM sys.dm_os_spinlock_stats
+  ORDER BY backoffs DESC;
+
+High backoffs on a specific spinlock type during heavy load is the primary signal.
+Common types and their usual root causes:
+  SOS_CACHESTORE:   unqualified object names in stored procedure calls (missing
+                    schema prefix, e.g. EXEC MyProc vs EXEC dbo.MyProc). Fix:
+                    fully qualify all object references in application code.
+  LOCK_HASH:        extremely high concurrency accessing the same row repeatedly.
+                    Rarely actionable without application redesign.
+  SOS_SCHEDULER:    internal scheduler contention on very high core-count systems.
+                    Usually resolved by SQL Server version upgrades (2022 improved
+                    spinlock efficiency internally).
+
+Note: Spinlock diagnosis beyond this level requires SQL Server Extended Events,
+debug symbols (sqlservr.pdb), and call stack analysis — engage Microsoft PSS or
+a senior SQL Server consultant. Do not attempt further spinlock tuning without
+those tools. The most actionable fix remains fully qualifying object names.
 """
         },
 
@@ -952,9 +1196,37 @@ Fix: Find and kill the blocking transaction:
   FROM sys.dm_tran_active_snapshot_database_transactions ORDER BY elapsed_time_seconds DESC;
 
 SCENARIO 3 — Allocation Page Contention (PAGELATCH on '2:*'):
-Many sessions simultaneously creating temp objects serialise through PFS/GAM pages.
+Many sessions simultaneously creating temp objects serialise through PFS/GAM/SGAM pages.
 IMPORTANT: PAGELATCH (no 'IO') = allocation contention. Different from PAGEIOLATCH.
+
+Identifying the allocation page type from wait_resource (format database_id:file_id:page_id):
+  PFS  page:  page_id is divisible by 8088 (e.g. 2:1:8088, 2:1:16176)
+              Tracks free space per page. Contended when many small allocations occur.
+  GAM  page:  page_id = 2, 8194, 16386 ... (every 64,000 pages, first is page 2)
+              Tracks which extents are fully used. One per ~4GB of data file.
+  SGAM page:  page_id = 3, 8195, 16387 ... (every 64,000 pages, first is page 3)
+              Tracks which mixed extents have free pages. Contended by small object creates.
+  The most common waits are on PFS (2:1:1, 2:1:2, 2:1:3 region) and SGAM (2:1:3).
+
+SQL Server version affects the fix path:
+  SQL Server 2016+: T1117 and T1118 behaviour is now ON by default. Round-robin
+    allocation across tempdb data files and improved PFS page allocation (KB4099472)
+    are already active. If Signal B fires on 2016+, the primary cause is likely
+    workload volume — the file count fix still applies if files < CPU core count.
+    Ensure KB4099472 cumulative update is applied for maximum improvement.
+  SQL Server 2014 and earlier: Consider trace flag -T1118 to force full-extent
+    allocations instead of mixed-page allocations, eliminating SGAM contention.
+    Note: -T1118 affects ALL databases on the instance — test in non-production first.
+    Include in SQL Server startup parameters: -T1118
+    Tradeoff: new objects that stay < 8 pages permanently waste up to 56KB of space.
+
 Fix: Add tempdb data files — one per CPU core, up to 8, all equal size.
+  Rule: if logical processors <= 8, use one file per logical processor.
+        if logical processors > 8, start at 8 files. If contention continues,
+        increase by multiples of 4 up to the number of logical processors.
+  All files MUST be equal size. Unequal sizes defeat the round-robin algorithm.
+  ALTER DATABASE tempdb ADD FILE (NAME='tempdev2', FILENAME='<path>\tempdev2.ndf',
+      SIZE=<same_as_existing>MB, MAXSIZE=UNLIMITED, FILEGROWTH=512MB);
 
 SCENARIO 4 — File Capacity and Unexplained Growth:
 
@@ -2478,6 +2750,7 @@ def verify_load():
         "cdc_log_pressure",
         "long_running_execution",
         "tempdb_pressure",
+        "hot_page_latch_contention",
     }
 
     # ── PostgreSQL expected types ──────────────────────────────────────────────

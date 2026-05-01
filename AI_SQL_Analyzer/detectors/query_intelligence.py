@@ -69,6 +69,10 @@ THRESHOLDS
   STALE_STATS_HOURS_THRESHOLD       = 24        (Signal E: not updated in 24h)
   STALE_STATS_MIN_ROWS              = 10_000    (Signal E: skip trivially small tables)
   MIN_IMPLICIT_CONVERT_EXECUTIONS   = 10        (Signal F: minimum executions to surface)
+  SAMPLED_STATS_MIN_ROWS            = 100_000   (Signal G: large tables where sample drift matters)
+  SAMPLED_STATS_MAX_SAMPLE_PCT      = 5.0       (Signal G: low sample rate threshold)
+  SAMPLED_STATS_AVG_RANGE_RATIO     = 2.0       (Signal G: avg_range_rows > eq_rows * ratio = anomaly)
+  SAMPLED_STATS_MIN_STEPS           = 5         (Signal G: skip statistics with too few histogram steps)
 
   Signal D thresholds live in index_pressure.py:
     MIN_TABLE_ROWS          = 100_000
@@ -114,6 +118,44 @@ IMPLICIT CONVERSION WARNINGS — Signal F
   errors. Implicit conversions prevent index seeks — adding an index does NOT
   fix them. They require data type alignment in the application or schema.
   Query Store must be enabled for Signal F; silently skipped otherwise.
+
+SAMPLED STATISTICS QUALITY — Signal G
+---------------------------------------
+  Detects statistics that are RECENTLY UPDATED but STRUCTURALLY MISLEADING
+  because the sample rate was too low to accurately represent the distinct
+  distribution — a different failure mode from Signal E (stale statistics).
+
+  Grounded in the asymmetric extrapolation behaviour documented in:
+  "Asymmetric Extrapolation in SQL Server Sampled Statistics Generation"
+  (github.com/clunn7363-dev/sql-server-sampled-statistics-asymmetry)
+
+  Root cause: SQL Server scales EQ_ROWS (point estimates) by rows/rows_sampled
+  but does NOT scale DISTINCT_RANGE_ROWS. As sampling rates fall with table
+  growth, AVG_RANGE_ROWS inflates while the true per-value frequency stays
+  constant. This causes plan degradation on organically grown tables even when
+  statistics appear current.
+
+  Detection: reads sys.dm_db_stats_histogram CROSS APPLY sys.dm_db_stats_properties
+  to find statistics objects where:
+    1. rows_sampled / rows < SAMPLED_STATS_MAX_SAMPLE_PCT (low sample rate)
+    2. MAX(average_range_rows) > MAX(equal_rows) * SAMPLED_STATS_AVG_RANGE_RATIO
+       (histogram anomaly — average range estimate suspiciously high relative
+       to point estimate; described as "high-risk anomaly" per validator review,
+       NOT "mathematically impossible" — factor of 2 avoids false positives)
+    3. COUNT(step_number) >= SAMPLED_STATS_MIN_STEPS (enough steps to be meaningful)
+    4. Guarded by EXISTS(dm_db_partition_stats) to avoid assertion errors on
+       SQL Server 2016 SP1 CU2+ with rowversion/string edge cases
+
+  AVAILABILITY: sys.dm_db_stats_histogram requires SQL Server 2016 SP1 CU2+
+  (KB3204804). Silently skipped on earlier builds via try/except.
+
+  PERMISSION NOTE: Same as Signal E — SELECT on statistics columns or
+  db_owner/db_ddladmin/sysadmin. Silent empty rowset if login lacks access.
+
+  Fix path: UPDATE STATISTICS <table> <stats_name> WITH FULLSCAN
+  This is different from Signal E: Signal E statistics are stale (data changed).
+  Signal G statistics are current but sampled too sparsely. FULLSCAN resolves
+  both, but Signal G should be investigated even when modification_counter is low.
 """
 
 from __future__ import annotations
@@ -132,15 +174,20 @@ STALE_STATS_MOD_PCT_THRESHOLD   = 10.0     # Signal E: >= 10% row modifications
 STALE_STATS_HOURS_THRESHOLD     = 24       # Signal E: not updated in last 24 hours
 STALE_STATS_MIN_ROWS            = 10_000   # Signal E: skip trivially small tables
 MIN_IMPLICIT_CONVERT_EXECUTIONS = 10       # Signal F: minimum executions to surface
+SAMPLED_STATS_MIN_ROWS          = 100_000  # Signal G: large tables where sample drift matters
+SAMPLED_STATS_MAX_SAMPLE_PCT    = 5.0      # Signal G: sample rate below this is low
+SAMPLED_STATS_AVG_RANGE_RATIO   = 2.0      # Signal G: avg_range_rows > eq_rows * ratio = anomaly
+SAMPLED_STATS_MIN_STEPS         = 5        # Signal G: skip stats with too few histogram steps
 
 
 def detect_query_intelligence_pattern(
-    missing_idx_df:      pd.DataFrame,
-    plan_instability_df: pd.DataFrame,
-    top_resource_df:     pd.DataFrame,
-    index_pressure_df:   pd.DataFrame = None,   # Signal D — backward-compatible default
-    stale_stats_df:      pd.DataFrame = None,   # Signal E — backward-compatible default
-    implicit_convert_df: pd.DataFrame = None,   # Signal F — backward-compatible default
+    missing_idx_df:           pd.DataFrame,
+    plan_instability_df:      pd.DataFrame,
+    top_resource_df:          pd.DataFrame,
+    index_pressure_df:        pd.DataFrame = None,   # Signal D — backward-compatible default
+    stale_stats_df:           pd.DataFrame = None,   # Signal E — backward-compatible default
+    implicit_convert_df:      pd.DataFrame = None,   # Signal F — backward-compatible default
+    sampled_stats_quality_df: pd.DataFrame = None,   # Signal G — backward-compatible default
 ) -> bool:
     """
     Returns True if any signal crosses its threshold.
@@ -156,6 +203,9 @@ def detect_query_intelligence_pattern(
               Returns False when stale_stats_df is None (backward compatible).
     Signal F: any rows with PlanAffectingConvert warnings and >= MIN_IMPLICIT_CONVERT_EXECUTIONS.
               Returns False when implicit_convert_df is None (backward compatible).
+    Signal G: any rows where statistics have low sample rate AND histogram anomaly
+              (avg_range_rows > eq_rows * SAMPLED_STATS_AVG_RANGE_RATIO).
+              Returns False when sampled_stats_quality_df is None (backward compatible).
     """
     has_missing_indexes = (
         missing_idx_df is not None and len(missing_idx_df) > 0
@@ -189,34 +239,42 @@ def detect_query_intelligence_pattern(
         implicit_convert_df is not None and len(implicit_convert_df) > 0
     )
 
+    # Signal G — sampled statistics quality anomaly
+    has_sampled_stats_anomaly = (
+        sampled_stats_quality_df is not None and len(sampled_stats_quality_df) > 0
+    )
+
     return (has_missing_indexes or has_plan_instability
             or has_expensive_queries or has_index_pressure
-            or has_stale_stats or has_implicit_conversions)
+            or has_stale_stats or has_implicit_conversions
+            or has_sampled_stats_anomaly)
 
 
 def get_query_intelligence_evidence(db_password: str) -> dict[str, pd.DataFrame]:
     """
-    Collect all six evidence DataFrames for SQL Server D9.
+    Collect all seven evidence DataFrames for SQL Server D9.
 
     Returns dict with keys:
-        "missing_indexes"    — Signal A: high-impact missing index DMV
-        "plan_instability"   — Signal B: Query Store plan variance
-        "top_resource"       — Signal C: high-read queries from dm_exec_query_stats
-        "index_pressure"     — Signal D: unused high-cost indexes (index_pressure.py)
-        "stale_stats"        — Signal E: tables with stale statistics
-        "implicit_conversions" — Signal F: Query Store plans with PlanAffectingConvert
+        "missing_indexes"       — Signal A: high-impact missing index DMV
+        "plan_instability"      — Signal B: Query Store plan variance
+        "top_resource"          — Signal C: high-read queries from dm_exec_query_stats
+        "index_pressure"        — Signal D: unused high-cost indexes (index_pressure.py)
+        "stale_stats"           — Signal E: tables with stale statistics
+        "implicit_conversions"  — Signal F: Query Store plans with PlanAffectingConvert
+        "sampled_stats_quality" — Signal G: low-sample histogram anomaly
 
     Never raises — all errors caught and logged to stdout.
     """
     from AI_SQL_Analyzer.data_sources.connections import connect_to_sql_server
 
     empty = {
-        "missing_indexes":     pd.DataFrame(),
-        "plan_instability":    pd.DataFrame(),
-        "top_resource":        pd.DataFrame(),
-        "index_pressure":      pd.DataFrame(),   # Signal D
-        "stale_stats":         pd.DataFrame(),   # Signal E
-        "implicit_conversions": pd.DataFrame(),  # Signal F
+        "missing_indexes":       pd.DataFrame(),
+        "plan_instability":      pd.DataFrame(),
+        "top_resource":          pd.DataFrame(),
+        "index_pressure":        pd.DataFrame(),        # Signal D
+        "stale_stats":           pd.DataFrame(),        # Signal E
+        "implicit_conversions":  pd.DataFrame(),        # Signal F
+        "sampled_stats_quality": pd.DataFrame(),        # Signal G
     }
 
     try:
@@ -534,6 +592,94 @@ def get_query_intelligence_evidence(db_password: str) -> dict[str, pd.DataFrame]
             print(f"⚠️  query_intelligence: implicit conversion query failed: {e}")
         result["implicit_conversions"] = pd.DataFrame()
 
+    # ── Signal G: Sampled statistics quality — low sample rate + histogram anomaly
+    # Detects statistics that are RECENTLY UPDATED but STRUCTURALLY MISLEADING.
+    # Root cause: SQL Server scales EQ_ROWS but not DISTINCT_RANGE_ROWS during
+    # sampled statistics, causing AVG_RANGE_ROWS to inflate as tables grow.
+    # This is a DIFFERENT failure mode from Signal E (stale stats).
+    # Signal E: data changed but stats not updated.
+    # Signal G: stats updated recently but sample too sparse for table size.
+    #
+    # Uses sys.dm_db_stats_histogram available from SQL Server 2016 SP1 CU2+.
+    # Same permissions as Signal E: SELECT on stats columns, or db_owner/db_ddladmin.
+    # Silently skipped on earlier builds (Invalid object name error caught).
+    #
+    # The EXISTS(dm_db_partition_stats) guard is required to prevent an assertion
+    # error on SQL Server 2016 SP1 CU2 (KB3204804) and SQL Server 2017 early builds
+    # when dm_db_stats_histogram is called on statistics with rowversion or certain
+    # string types. Filter to tables with actual rows before CROSS APPLY.
+    #
+    # AVG_RANGE_ROWS > EQ_ROWS * SAMPLED_STATS_AVG_RANGE_RATIO is a high-risk
+    # anomaly signal (NOT "mathematically impossible" — some legitimate distributions
+    # can produce this, but combined with low sample rate it is a strong indicator
+    # of the asymmetric extrapolation behaviour documented in the whitepaper).
+    try:
+        result["sampled_stats_quality"] = pd.read_sql("""
+        SELECT TOP 15
+            OBJECT_NAME(s.object_id)              AS table_name,
+            s.name                                AS stats_name,
+            s.object_id,
+            s.stats_id,
+            sp.rows                               AS table_rows,
+            sp.rows_sampled,
+            ROUND(
+                100.0 * sp.rows_sampled / NULLIF(sp.rows, 0), 2
+            )                                     AS sample_pct,
+            sp.last_updated,
+            DATEDIFF(HOUR, sp.last_updated, GETDATE()) AS hours_since_update,
+            sp.modification_counter,
+            h_agg.step_count,
+            h_agg.max_avg_range_rows,
+            h_agg.max_equal_rows,
+            ROUND(
+                h_agg.max_avg_range_rows / NULLIF(h_agg.max_equal_rows, 0), 2
+            )                                     AS avg_range_to_eq_ratio,
+            s.no_recompute
+        FROM sys.stats s
+        CROSS APPLY sys.dm_db_stats_properties(s.object_id, s.stats_id) sp
+        JOIN sys.objects o ON s.object_id = o.object_id
+        CROSS APPLY (
+            SELECT
+                COUNT(h.step_number)              AS step_count,
+                MAX(h.average_range_rows)         AS max_avg_range_rows,
+                MAX(h.equal_rows)                 AS max_equal_rows
+            FROM sys.dm_db_stats_histogram(s.object_id, s.stats_id) h
+        ) h_agg
+        WHERE o.type = 'U'
+          AND o.is_ms_shipped = 0
+          AND sp.rows >= ?                         -- SAMPLED_STATS_MIN_ROWS
+          AND sp.rows_sampled > 0
+          AND ROUND(100.0 * sp.rows_sampled / NULLIF(sp.rows, 0), 2) < ?  -- SAMPLED_STATS_MAX_SAMPLE_PCT
+          AND h_agg.step_count >= ?                -- SAMPLED_STATS_MIN_STEPS
+          AND h_agg.max_equal_rows > 0
+          AND h_agg.max_avg_range_rows > h_agg.max_equal_rows * ?  -- SAMPLED_STATS_AVG_RANGE_RATIO
+          -- Guard: only tables with actual rows — prevents assertion error on
+          -- SQL Server 2016 SP1 CU2 with rowversion/string statistics (KB3204804)
+          AND EXISTS (
+              SELECT 1 FROM sys.dm_db_partition_stats ps
+              WHERE ps.object_id = s.object_id
+                AND ps.index_id IN (0, 1)
+                AND ps.row_count > 0
+          )
+        ORDER BY avg_range_to_eq_ratio DESC
+        """, conn, params=[
+            SAMPLED_STATS_MIN_ROWS,
+            SAMPLED_STATS_MAX_SAMPLE_PCT,
+            SAMPLED_STATS_MIN_STEPS,
+            SAMPLED_STATS_AVG_RANGE_RATIO,
+        ])
+    except Exception as e:
+        err_lower = str(e).lower()
+        if "invalid object" in err_lower or "dm_db_stats_histogram" in err_lower:
+            print("ℹ️  query_intelligence: Signal G skipped — "
+                  "sys.dm_db_stats_histogram requires SQL Server 2016 SP1 CU2+.")
+        elif "permission" in err_lower or "denied" in err_lower:
+            print("ℹ️  query_intelligence: Signal G — statistics visibility limited "
+                  "(opsinsights_svc needs SELECT on stats columns or VIEW DATABASE STATE).")
+        else:
+            print(f"⚠️  query_intelligence: sampled stats quality query failed: {e}")
+        result["sampled_stats_quality"] = pd.DataFrame()
+
     try:
         conn.close()
     except Exception:
@@ -543,17 +689,18 @@ def get_query_intelligence_evidence(db_password: str) -> dict[str, pd.DataFrame]
 
 
 def build_query_intelligence_description(
-    missing_idx_df:      pd.DataFrame,
-    plan_instability_df: pd.DataFrame,
-    top_resource_df:     pd.DataFrame,
-    index_pressure_df:   pd.DataFrame = None,   # Signal D — backward-compatible default
-    stale_stats_df:      pd.DataFrame = None,   # Signal E — backward-compatible default
-    implicit_convert_df: pd.DataFrame = None,   # Signal F — backward-compatible default
+    missing_idx_df:           pd.DataFrame,
+    plan_instability_df:      pd.DataFrame,
+    top_resource_df:          pd.DataFrame,
+    index_pressure_df:        pd.DataFrame = None,   # Signal D — backward-compatible default
+    stale_stats_df:           pd.DataFrame = None,   # Signal E — backward-compatible default
+    implicit_convert_df:      pd.DataFrame = None,   # Signal F — backward-compatible default
+    sampled_stats_quality_df: pd.DataFrame = None,   # Signal G — backward-compatible default
 ) -> str:
     """
     Build human-readable description for register_issue() and the AI prompt.
 
-    Each signal contributes one clause. Signals E/F appended when present.
+    Each signal contributes one clause. Signals E/F/G appended when present.
     """
     parts = []
 
@@ -638,6 +785,21 @@ def build_query_intelligence_description(
             f"convert_issue='{top.get('convert_issue', '?')}' "
             f"executions={top.get('execution_count', 0)}. "
             f"Index seeks blocked — fix requires data type alignment, not an index."
+        )
+
+    # Signal G — sampled statistics quality anomaly
+    if sampled_stats_quality_df is not None and len(sampled_stats_quality_df) > 0:
+        top = sampled_stats_quality_df.iloc[0]
+        ratio   = float(top.get("avg_range_to_eq_ratio", 0))
+        sample  = float(top.get("sample_pct", 0))
+        parts.append(
+            f"{len(sampled_stats_quality_df)} statistic(s) with low-sample histogram anomaly. "
+            f"Top: table='{top.get('table_name', '?')}' "
+            f"stats='{top.get('stats_name', '?')}' "
+            f"sample_pct={sample:.1f}% "
+            f"avg_range_to_eq_ratio={ratio:.1f}x. "
+            f"Statistics may be recently updated but structurally misleading — "
+            f"FULLSCAN required."
         )
 
     if not parts:
