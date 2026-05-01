@@ -299,12 +299,56 @@ SIGNAL C — TOP RESOURCE CONSUMERS (last 24h):
   ...
 ```
 
-`qi_combined.attrs` carries `missing_index_count`, `plan_instability_count`, and
-`top_resource_count` so `build_ai_context()` can render only the sub-sections that
+`qi_combined.attrs` carries `missing_index_count`, `plan_instability_count`, `top_resource_count`,
+`index_pressure_count` (Signal D), `stale_stats_count` (Signal E), `implicit_convert_count` (Signal F),
+and `sampled_stats_count` (Signal G) so `build_ai_context()` can render only the sub-sections that
 fired. The `MIN_TABLE_ROWS_FOR_INDEX = 1_000` filter is applied at the SQL level —
 rows in `missing_indexes` DataFrame are guaranteed to have `table_row_count >= 1_000`.
 The `cardinality_warning` field is `'no'` for high-selectivity columns and
 `'YES — low cardinality column detected...'` for columns with density >= 0.10.
+
+**Signals D, E, F, G** (added to D9 in v3.9.0, wired through proxy fix):
+
+- **Signal D — Unused high-cost indexes causing write amplification:**
+  Fires when `index_pressure.py` returns `confidence_score >= 60` for an index
+  with `table_row_count >= 100k`, `index_size_mb >= 100`, `write_overhead >= 50k`,
+  and zero reads. Rendered as:
+  ```
+  SIGNAL D — WRITE-AMPLIFYING UNUSED INDEXES (1 found):
+    table='dbo.Orders'  index='IX_Orders_Status'  size_mb=420  write_overhead=840,000
+    confidence=78  is_primary_key=False  is_unique_constraint=False
+    NOTE: This index is maintained on every INSERT/UPDATE/DELETE but never used for reads.
+    DISABLE before DROP to validate. Check stats age >= 30 days before acting.
+  ```
+
+- **Signal E — Stale statistics on large tables:**
+  Fires when `mod_pct >= 10%` AND `hours_since_analyze > 24` AND `table_rows >= 10k`.
+  Rendered as:
+  ```
+  SIGNAL E — STALE STATISTICS (1 table):
+    table='dbo.OrderLines'  rows=4,820,000  mod_pct=18.4%  hours_since_analyze=72
+    NOTE: Outdated statistics cause plan regressions. Run UPDATE STATISTICS WITH FULLSCAN.
+  ```
+
+- **Signal F — Implicit type conversions causing index scans:**
+  Fires when Query Store plan XML contains `PlanAffectingConvert` with `ConvertIssue=ImplicitConversion`.
+  Rendered as:
+  ```
+  SIGNAL F — IMPLICIT TYPE CONVERSIONS (1 query):
+    query_id=1042  expression='CONVERT_IMPLICIT(nvarchar, CustomerID)'
+    NOTE: Type mismatch prevents index seek. Fix column type or cast in query.
+  ```
+
+- **Signal G — Sampled statistics with histogram anomalies:**
+  Fires when `sample_pct < 5%` AND `avg_range_to_eq_ratio > 2.0` (KB3204804, SQL 2016 SP1 CU2+).
+  Proxy bug fixed in v3.9.0 — Signal G was collected but silently dropped before this fix.
+  Rendered as:
+  ```
+  SIGNAL G — SAMPLED STATISTICS ANOMALY (1 object):
+    table='dbo.Sessions'  stat='_WA_Sys_UserID'  sample_pct=1.2%  avg_range_to_eq_ratio=4.8
+    NOTE: Low sample rate with high range/equality skew — optimizer underestimates rows.
+    Fix: UPDATE STATISTICS dbo.Sessions WITH FULLSCAN (KB3204804).
+  ```
 have data.
 
 #### Detector 10 — tempdb Pressure
@@ -353,6 +397,35 @@ SIGNAL B — ACTIVE PAGEIOLATCH WAITERS (5 session(s)):
 ```
 
 `io_combined.attrs` carries `stalled_file_count` and `pagelatch_count`.
+
+#### Detector 14 — Hot Page / Last-Page Insert Latch Contention
+
+```
+HOT PAGE LATCH CONTENTION:
+
+SIGNAL A — PAGELATCH_EX/SH ON USER DATABASE PAGES (2 hot page(s)):
+  page=5:1:84729  db=OpsInsights  object='dbo.Orders'  index='CIX_Orders'
+    index_type=CLUSTERED  page_type=DATA_PAGE  waiter_count=7  max_wait_ms=320
+    NOTE: Sequential-key clustered index — all inserts compete for rightmost leaf page.
+  page=5:1:84730  db=OpsInsights  object='dbo.Orders'  index='CIX_Orders'
+    index_type=CLUSTERED  page_type=DATA_PAGE  waiter_count=4  max_wait_ms=180
+
+TOTAL PAGELATCH WAITERS: 11 across 2 hot page(s).
+NOTE: wait_resource NOT LIKE '2:%' confirms this is NOT tempdb (D10).
+      PAGELATCH (no IO prefix) confirms pages are already in buffer pool (not D11).
+      Root cause: sequential IDENTITY/datetime key causing last-page insert contention.
+Fix paths (in order): OPTIMIZE_FOR_SEQUENTIAL_KEY (SQL 2019+, least invasive),
+  hash partitioning computed column, NEWSEQUENTIALID(), table partitioning, fill factor.
+```
+
+`hpl_combined.attrs` carries `hot_page_count`, `total_waiters`, and `max_waiter_count`.
+
+The critical three-way PAGELATCH distinction surfaced in the prompt:
+- **D10 Signal B**: `PAGELATCH_*` on `wait_resource LIKE '2:%'` — tempdb allocation pages
+- **D11 Signal B**: `PAGEIOLATCH_*` — pages being loaded from disk (I/O bound)
+- **D14**: `PAGELATCH_*` on user database pages (`wait_resource NOT LIKE '2:%'`, `database_id > 4`) — B-tree pages already in buffer pool
+
+Live-only. Not present in historical mode — `sys.dm_os_waiting_tasks` reflects the current instant only.
 
 ---
 
@@ -431,17 +504,17 @@ Respond ONLY in JSON with keys: root_cause, confidence, evidence, recommended_ac
 
 ## Section presence by detector type
 
-| Section | D1 Job Slow | D2 Contention | D3 Trending | D4 Deadlock | D5 Memory | D6 CPU | D7 CDC | D8 LR | D9 QI | D10 TD | D11 IO |
-|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| 1 Role + Rules | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| 2 Reasoning Order | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| 3 Incident Summary | job delta | contention | trend | resource | resource | resource | resource | resource | resource | resource | resource |
-| 4 Temporal | if available | if available | if available | if available | if available | if available | if available | if available | if available | if available | if available |
-| 5 Query Regression | if QS data | — | if QS data | — | — | — | — | — | — | — | — |
-| 6 Blocking Evidence | scoped | full snapshot | empty | empty | empty | empty | empty | empty | empty | empty | empty |
-| 7 Resource Evidence | — | — | — | deadlock fmt | memory fmt | cpu fmt | cdc fmt | lr fmt | qi fmt | tempdb fmt | io fmt |
-| 8 Server Context | if live | if live | if live | if live | if live | if live | if live | if live | if live | — | — |
-| 9 Runbooks | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Section | D1 Job Slow | D2 Contention | D3 Trending | D4 Deadlock | D5 Memory | D6 CPU | D7 CDC | D8 LR | D9 QI | D10 TD | D11 IO | D14 HPL |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| 1 Role + Rules | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| 2 Reasoning Order | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| 3 Incident Summary | job delta | contention | trend | resource | resource | resource | resource | resource | resource | resource | resource | resource |
+| 4 Temporal | if available | if available | if available | if available | if available | if available | if available | if available | if available | if available | if available | if available |
+| 5 Query Regression | if QS data | — | if QS data | — | — | — | — | — | — | — | — | — |
+| 6 Blocking Evidence | scoped | full snapshot | empty | empty | empty | empty | empty | empty | empty | empty | empty | empty |
+| 7 Resource Evidence | — | — | — | deadlock fmt | memory fmt | cpu fmt | cdc fmt | lr fmt | qi fmt | tempdb fmt | io fmt | hpl fmt |
+| 8 Server Context | if live | if live | if live | if live | if live | if live | if live | if live | if live | — | — | — |
+| 9 Runbooks | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 
 ---
 
