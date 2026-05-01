@@ -31,8 +31,8 @@ def _file_stats_df(read_stalls=None, write_stalls=None, db_names=None):
         "avg_total_stall_ms": [(r+w)/2 for r,w in zip(rs,ws)],
         "num_of_reads":       [10_000]*n,
         "num_of_writes":      [5_000]*n,
-        "io_stall_read":      [r*10_000 for r in rs],
-        "io_stall_write":     [w*5_000 for w in ws],
+        "io_stall_read_ms":   [r*10_000 for r in rs],
+        "io_stall_write_ms":  [w*5_000 for w in ws],
         "size_mb":            [10_240]*n,
     })
 
@@ -40,7 +40,7 @@ def _file_stats_df(read_stalls=None, write_stalls=None, db_names=None):
 def _empty_file_df():
     return pd.DataFrame(columns=["database_name","physical_name","logical_name",
         "avg_read_stall_ms","avg_write_stall_ms","avg_total_stall_ms",
-        "num_of_reads","num_of_writes","io_stall_read","io_stall_write","size_mb"])
+        "num_of_reads","num_of_writes","io_stall_read_ms","io_stall_write_ms","size_mb"])
 
 
 def _pageiolatch_df(rows=0):

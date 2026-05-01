@@ -1462,126 +1462,12 @@ def _run_date_range(date_range_str: str, no_ai: bool = False) -> int:
                 event_start=TARGET_DATE,
                 event_end=TARGET_DATE,
             )
-        # ── Detector 10: tempdb pressure — live-only ────────────────────────────
-        td_evidence   = get_tempdb_pressure_evidence()
-        td_sessions   = td_evidence.get("session_usage", pd.DataFrame())
-        td_latches    = td_evidence.get("page_latches",  pd.DataFrame())
-        td_file_space = td_evidence.get("file_space",    pd.DataFrame())
-        td_net_growth = td_evidence.get("net_growth",    pd.DataFrame())
-        if detect_tempdb_pressure_pattern(td_sessions, td_latches, td_file_space, td_net_growth):
-            td_desc = build_tempdb_pressure_description(td_sessions, td_latches, td_file_space, td_net_growth)
-            td_combined = pd.concat(
-                [df for df in [td_sessions, td_latches, td_file_space, td_net_growth] if len(df) > 0],
-                ignore_index=True,
-            )
-            td_combined.attrs["version_store_mb"]   = td_sessions.attrs.get("version_store_mb", 0) if len(td_sessions) > 0 else 0
-            td_combined.attrs["session_count"]       = len(td_sessions)
-            td_combined.attrs["pagelatch_count"]     = len(td_latches)
-            td_combined.attrs["file_space_count"]    = len(td_file_space)
-            td_combined.attrs["net_growth_count"]    = len(td_net_growth)
-            td_combined.attrs["file_pct_max"]        = float(td_file_space.iloc[0].get("pct_used", 0)) if len(td_file_space) > 0 else 0.0
-            register_issue(
-                issues=issues,
-                issue_type="tempdb_pressure",
-                job_name="TEMPDB_PRESSURE",
-                current=0,
-                baseline=0,
-                query_data=pd.DataFrame(),
-                block_df=pd.DataFrame(),
-                description=td_desc,
-                resource_df=td_combined,
-                event_start=TARGET_DATE,
-                event_end=TARGET_DATE,
-            )
-
-        # ── Detector 11: storage I/O saturation — live-only ─────────────────────
-        io_evidence   = get_io_saturation_evidence()
-        io_files      = io_evidence.get("file_stats",   pd.DataFrame())
-        io_latches    = io_evidence.get("page_latches",  pd.DataFrame())
-        if detect_io_saturation_pattern(io_files, io_latches):
-            io_desc = build_io_saturation_description(io_files, io_latches)
-            io_combined = pd.concat(
-                [df for df in [io_files, io_latches] if len(df) > 0],
-                ignore_index=True,
-            )
-            io_combined.attrs["stalled_file_count"]  = len(io_files)
-            io_combined.attrs["pagelatch_count"]     = len(io_latches)
-            register_issue(
-                issues=issues,
-                issue_type="io_saturation",
-                job_name="IO_SATURATION",
-                current=0,
-                baseline=0,
-                query_data=pd.DataFrame(),
-                block_df=pd.DataFrame(),
-                description=io_desc,
-                resource_df=io_combined,
-                event_start=TARGET_DATE,
-                event_end=TARGET_DATE,
-            )
-
-        # ── Detector 10: tempdb pressure — live-only ─────────────────────────────
-        td_evidence = get_tempdb_pressure_evidence()
-        td_sessions = td_evidence.get("session_usage", pd.DataFrame())
-        td_latches  = td_evidence.get("page_latches",  pd.DataFrame())
-        if detect_tempdb_pressure_pattern(td_sessions, td_latches):
-            td_desc = build_tempdb_pressure_description(td_sessions, td_latches)
-            td_combined = pd.concat(
-                [df for df in [td_sessions, td_latches] if len(df) > 0],
-                ignore_index=True,
-            )
-            td_combined.attrs["version_store_mb"] = td_sessions.attrs.get("version_store_mb", 0) if len(td_sessions) > 0 else 0
-            td_combined.attrs["session_count"]    = len(td_sessions)
-            td_combined.attrs["pagelatch_count"]  = len(td_latches)
-            register_issue(
-                issues=issues, issue_type="tempdb_pressure",
-                job_name="TEMPDB_PRESSURE", current=0, baseline=0,
-                query_data=pd.DataFrame(), block_df=pd.DataFrame(),
-                description=td_desc, resource_df=td_combined,
-                event_start=TARGET_DATE, event_end=TARGET_DATE,
-            )
-
-        # ── Detector 11: storage I/O saturation — live-only ──────────────────
-        io_evidence = get_io_saturation_evidence()
-        io_files    = io_evidence.get("file_stats",   pd.DataFrame())
-        io_latches  = io_evidence.get("page_latches",  pd.DataFrame())
-        if detect_io_saturation_pattern(io_files, io_latches):
-            io_desc = build_io_saturation_description(io_files, io_latches)
-            io_combined = pd.concat(
-                [df for df in [io_files, io_latches] if len(df) > 0],
-                ignore_index=True,
-            )
-            io_combined.attrs["stalled_file_count"] = len(io_files)
-            io_combined.attrs["pagelatch_count"]    = len(io_latches)
-            register_issue(
-                issues=issues, issue_type="io_saturation",
-                job_name="IO_SATURATION", current=0, baseline=0,
-                query_data=pd.DataFrame(), block_df=pd.DataFrame(),
-                description=io_desc, resource_df=io_combined,
-                event_start=TARGET_DATE, event_end=TARGET_DATE,
-            )
-
-        # ── Detector 14: hot page latch contention — live-only ─────────────
-        hpl_evidence  = get_hot_page_latch_evidence()
-        hpl_pages     = hpl_evidence.get("hot_pages",  pd.DataFrame())
-        hpl_waiters   = hpl_evidence.get("waiters",    pd.DataFrame())
-        if detect_hot_page_latch_pattern(hpl_pages):
-            hpl_desc = build_hot_page_latch_description(hpl_pages, hpl_waiters)
-            hpl_combined = pd.concat(
-                [df for df in [hpl_pages, hpl_waiters] if len(df) > 0],
-                ignore_index=True,
-            )
-            hpl_combined.attrs["hot_page_count"]   = len(hpl_pages)
-            hpl_combined.attrs["total_waiters"]     = len(hpl_waiters)
-            top_waiter_count = int(hpl_pages.iloc[0].get("waiter_count", 0)) if len(hpl_pages) > 0 else 0
-            hpl_combined.attrs["max_waiter_count"]  = top_waiter_count
-            register_issue(
-                issues=issues, issue_type="hot_page_latch_contention",
-                job_name="HOT_PAGE_LATCH", current=0, baseline=0,
-                query_data=pd.DataFrame(), block_df=pd.DataFrame(),
-                description=hpl_desc, resource_df=hpl_combined,
-                event_start=TARGET_DATE, event_end=TARGET_DATE,
-            )
+        # ── Detectors 10, 11, 14 are live-only — skipped in date-range replay ──
+        # sys.dm_db_session_space_usage, sys.dm_io_virtual_file_stats, and
+        # sys.dm_os_waiting_tasks reflect the current instant only. There is no
+        # snapshot table for these signals. Running them in historical replay
+        # always returns live (not historical) data, which is misleading in a
+        # postmortem context and can produce duplicate incidents.
 
         results = _run_analysis_loop(issues, server_context_cached, store_results=True)
         total_issues += len([r for r in results if not r.get("suppressed")])
@@ -2368,6 +2254,88 @@ Historical mode requires:
             description=desc, resource_df=alertable_df,
             event_start=lr_event_time,
             event_end=lr_event_time,
+        )
+
+    # ── Detector 9: Query intelligence ────────────────────────────────────────
+    # Fires in BOTH live and historical mode (Query Store + plan cache are durable).
+    qi_evidence      = get_query_intelligence_evidence()
+    qi_missing       = qi_evidence.get("missing_indexes",      pd.DataFrame())
+    qi_plans         = qi_evidence.get("plan_instability",     pd.DataFrame())
+    qi_top           = qi_evidence.get("top_resource",         pd.DataFrame())
+    qi_idx_press     = qi_evidence.get("index_pressure",       pd.DataFrame())  # Signal D
+    qi_stale_stats   = qi_evidence.get("stale_stats",          pd.DataFrame())  # Signal E
+    qi_implicit_conv = qi_evidence.get("implicit_conversions", pd.DataFrame())  # Signal F
+    if detect_query_intelligence_pattern(
+        qi_missing, qi_plans, qi_top, qi_idx_press,
+        qi_stale_stats, qi_implicit_conv,
+    ):
+        qi_desc = build_query_intelligence_description(
+            qi_missing, qi_plans, qi_top, qi_idx_press,
+            qi_stale_stats, qi_implicit_conv,
+        )
+        qi_combined = pd.concat(
+            [df for df in [qi_missing, qi_plans, qi_top, qi_idx_press,
+                           qi_stale_stats, qi_implicit_conv] if len(df) > 0],
+            ignore_index=True,
+        )
+        qi_combined.attrs["missing_index_count"]    = len(qi_missing)
+        qi_combined.attrs["plan_instability_count"] = len(qi_plans)
+        qi_combined.attrs["top_resource_count"]     = len(qi_top)
+        qi_combined.attrs["index_pressure_count"]   = len(qi_idx_press)
+        qi_combined.attrs["stale_stats_count"]      = len(qi_stale_stats)
+        qi_combined.attrs["implicit_convert_count"] = len(qi_implicit_conv)
+        register_issue(
+            issues=issues, issue_type="query_intelligence",
+            job_name="QUERY_INTELLIGENCE",
+            current=0, baseline=0,
+            query_data=pd.DataFrame(), block_df=pd.DataFrame(),
+            description=qi_desc, resource_df=qi_combined,
+        )
+
+    # ── Detector 10: tempdb pressure — live-only ──────────────────────────────
+    td_evidence   = get_tempdb_pressure_evidence()
+    td_sessions   = td_evidence.get("session_usage", pd.DataFrame())
+    td_latches    = td_evidence.get("page_latches",  pd.DataFrame())
+    td_file_space = td_evidence.get("file_space",    pd.DataFrame())
+    td_net_growth = td_evidence.get("net_growth",    pd.DataFrame())
+    if detect_tempdb_pressure_pattern(td_sessions, td_latches, td_file_space, td_net_growth):
+        td_desc = build_tempdb_pressure_description(td_sessions, td_latches, td_file_space, td_net_growth)
+        td_combined = pd.concat(
+            [df for df in [td_sessions, td_latches, td_file_space, td_net_growth] if len(df) > 0],
+            ignore_index=True,
+        )
+        td_combined.attrs["version_store_mb"] = td_sessions.attrs.get("version_store_mb", 0) if len(td_sessions) > 0 else 0
+        td_combined.attrs["session_count"]    = len(td_sessions)
+        td_combined.attrs["pagelatch_count"]  = len(td_latches)
+        td_combined.attrs["file_space_count"] = len(td_file_space)
+        td_combined.attrs["net_growth_count"] = len(td_net_growth)
+        td_combined.attrs["file_pct_max"]     = float(td_file_space.iloc[0].get("pct_used", 0)) if len(td_file_space) > 0 else 0.0
+        register_issue(
+            issues=issues, issue_type="tempdb_pressure",
+            job_name="TEMPDB_PRESSURE",
+            current=0, baseline=0,
+            query_data=pd.DataFrame(), block_df=pd.DataFrame(),
+            description=td_desc, resource_df=td_combined,
+        )
+
+    # ── Detector 11: storage I/O saturation — live-only ───────────────────────
+    io_evidence = get_io_saturation_evidence()
+    io_files    = io_evidence.get("file_stats",   pd.DataFrame())
+    io_latches  = io_evidence.get("page_latches", pd.DataFrame())
+    if detect_io_saturation_pattern(io_files, io_latches):
+        io_desc = build_io_saturation_description(io_files, io_latches)
+        io_combined = pd.concat(
+            [df for df in [io_files, io_latches] if len(df) > 0],
+            ignore_index=True,
+        )
+        io_combined.attrs["stalled_file_count"] = len(io_files)
+        io_combined.attrs["pagelatch_count"]    = len(io_latches)
+        register_issue(
+            issues=issues, issue_type="io_saturation",
+            job_name="IO_SATURATION",
+            current=0, baseline=0,
+            query_data=pd.DataFrame(), block_df=pd.DataFrame(),
+            description=io_desc, resource_df=io_combined,
         )
 
     # ── Detector 14: hot page / last-page insert latch — live-only ─────

@@ -224,17 +224,23 @@ def get_tempdb_pressure_evidence(db_password: str) -> dict[str, pd.DataFrame]:
             f.name                                                        AS file_name,
             f.physical_name,
             f.size            * 8 / 1024                                  AS size_mb,
-            u.allocated_extent_page_count * 8 / 1024                     AS used_mb,
-            (f.size - u.allocated_extent_page_count) * 8 / 1024          AS free_mb,
+            -- used_mb = pages actually holding live data (total minus free extents).
+            -- allocated_extent_page_count is the wrong metric here — it counts all
+            -- extents allocated from the OS including pre-allocated and mixed extents
+            -- that contain no live data. This causes used_mb > size_mb and pct_used
+            -- > 100% as a false positive. (total_page_count - unallocated_extent_page_count)
+            -- matches FILEPROPERTY(name, 'SpaceUsed') and is the correct measure.
+            (u.total_page_count - u.unallocated_extent_page_count) * 8 / 1024  AS used_mb,
+            u.unallocated_extent_page_count * 8 / 1024                          AS free_mb,
             ROUND(
-                100.0 * u.allocated_extent_page_count
-                / NULLIF(f.size, 0), 1
+                100.0 * (u.total_page_count - u.unallocated_extent_page_count)
+                / NULLIF(u.total_page_count, 0), 1
             )                                                             AS pct_used
         FROM sys.dm_db_file_space_usage      u
         JOIN tempdb.sys.database_files       f ON u.file_id = f.file_id
         WHERE f.type_desc = 'ROWS'
-          AND ROUND(100.0 * u.allocated_extent_page_count
-                    / NULLIF(f.size, 0), 1) >= ?
+          AND ROUND(100.0 * (u.total_page_count - u.unallocated_extent_page_count)
+                    / NULLIF(u.total_page_count, 0), 1) >= ?
         ORDER BY pct_used DESC
         """, conn, params=[TEMPDB_FILE_PCT_CRITICAL])
 

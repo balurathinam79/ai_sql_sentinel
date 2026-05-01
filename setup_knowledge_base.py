@@ -175,7 +175,17 @@ Investigation steps (first 5 minutes):
 
 Recommended actions (in order):
 1. If data volume grew: validate batch sizing; add/revise rowcount-based partitioning.
-2. If index fragmentation > 30%: EXEC sp_MSforeachtable 'ALTER INDEX ALL ON ? REBUILD'
+2. If index fragmentation > 30% on a key index: rebuild that specific index.
+   First identify the fragmented index:
+     SELECT OBJECT_NAME(object_id) AS table_name, name AS index_name,
+            avg_fragmentation_in_percent
+     FROM sys.dm_db_index_physical_stats(DB_ID(), NULL, NULL, NULL, 'LIMITED')
+     JOIN sys.indexes USING (object_id, index_id)
+     WHERE avg_fragmentation_in_percent > 30 AND index_id > 0
+     ORDER BY avg_fragmentation_in_percent DESC;
+   Then rebuild only that index: ALTER INDEX <index_name> ON <schema>.<table> REBUILD;
+   Do NOT use sp_MSforeachtable to rebuild all indexes — it is untargeted, can run
+   for hours, and triggers full locks on every table on the instance.
 3. If TempDB spill: review memory grant hints; add indexes to avoid large sorts.
 4. If competing jobs overlap: stagger schedules; add resource governor pools.
 5. If statistics stale: UPDATE STATISTICS <table> WITH FULLSCAN.
@@ -257,6 +267,9 @@ Investigation steps (first 3 minutes):
 Recommended actions (in order):
 1. Immediate: if head blocker is a runaway query, KILL <session_id> (with DBA approval).
 2. Short-term: Enable RCSI to eliminate reader/writer blocking:
+   ⚠️  REQUIRES CHANGE APPROVAL — this is a database-wide isolation change.
+   RCSI briefly takes the database to single-user mode during enablement.
+   Assess application locking behaviour with your team before enabling.
    ALTER DATABASE <db> SET READ_COMMITTED_SNAPSHOT ON;
 3. Medium-term: Load fact tables via staging + partition switch to minimise lock duration.
 4. Medium-term: Review ETL — use smaller batch sizes with explicit COMMIT per batch.
@@ -572,6 +585,94 @@ Escalation:
   Consider scheduling regular FULLSCAN maintenance for this table specifically.
 """},
 
+        # ── query_performance (Signal D — index pressure / write amplification) ──
+        {
+            "title": "Query Intelligence — Signal D: Unused High-Cost Indexes Causing Write Amplification",
+            "issue_type": "query_performance",
+            "content": """
+Signal fingerprint (Detector 9 — Signal D):
+- issue_type = query_intelligence (SQL Server D9)
+- Signal D fires: index_pressure.py scoring engine returns confidence_score >= 60/100
+  for one or more indexes where ALL of the following are true simultaneously:
+    table_row_count >= 100,000       (large table — write overhead is meaningful)
+    index_size_mb >= 100             (index >= 100MB — meaningful space and buffer pool cost)
+    write_overhead (user_updates) >= 50,000  (table is write-active since last server restart)
+    read_activity (user_seeks + user_scans + user_lookups) = 0  (index never used for reads)
+    is_primary_key = 0, is_unique_constraint = 0  (never remove PK or UNIQUE constraints)
+- Evidence includes: table_name, index_name, index_type, write_overhead,
+  index_size_mb, confidence_score (0-100), is_primary_key, is_unique_constraint
+- Statistics age guard: dm_db_index_usage_stats resets on server restart;
+  detector stays silent if statistics age < 3 days (MIN_STATS_AGE_DAYS)
+
+CRITICAL DISTINCTION — Signal D vs Signal A:
+  Signal A: table is MISSING an index SQL Server has been asking for repeatedly.
+            Fix: ADD an index.
+  Signal D: table is CARRYING an index that is being maintained on every write
+            but is NEVER read. The index is net-negative.
+            Fix: DISABLE or DROP the index — do NOT add more indexes alongside it.
+  If both Signal A and Signal D fire for the same table:
+  The AI must produce ONE consolidated recommendation: "add index X, remove index Y"
+  not two separate incidents. This is why both signals live inside D9 together.
+
+Why unused indexes cause write amplification:
+Every INSERT, UPDATE, or DELETE on a table must also update every B-tree index
+on that table. An unused index on a write-heavy table adds:
+  - Extra log record writes (transaction log grows faster)
+  - Extra buffer pool consumption (index pages occupy RAM that data pages cannot)
+  - Extra lock acquisitions (page-level locks on index leaf pages during DML)
+  - Extra latch contention (PAGELATCH_EX on index pages under high concurrency)
+  - Longer bulk load times (every row loaded must maintain all indexes)
+A single 500MB unused index on a table receiving 1M row updates/day can add
+5-15% to transaction duration and 10-30% to log throughput.
+
+Confidence scoring (additive, 0-100):
+  +30   index_size_mb >= 500  (large — significant buffer pool and space cost)
+  +20   index_size_mb >= 100  (medium — noticeable but not critical)
+  +30   write_overhead >= 500,000  (very high — index maintenance is a major bottleneck)
+  +20   write_overhead >= 50,000   (high — measurable overhead)
+  Score >= 60 required to surface. A marginal case never fires.
+
+Safe removal process — NEVER drop without validating:
+1. Confirm the index is genuinely unused — not just unused since last restart:
+   How many days has dm_db_index_usage_stats been accumulating?
+   Rule of thumb: match the longest reporting cycle (monthly reports = 35+ days).
+   SELECT DATEDIFF(DAY, sqlserver_start_time, GETDATE()) AS stats_age_days
+   FROM sys.dm_os_sys_info;
+
+2. Check if the index is referenced by any query plan in Query Store:
+   SELECT DISTINCT qt.query_sql_text
+   FROM sys.query_store_plan p
+   JOIN sys.query_store_query q ON p.query_id = q.query_id
+   JOIN sys.query_store_query_text qt ON q.query_text_id = qt.query_text_id
+   WHERE CAST(p.query_plan AS NVARCHAR(MAX)) LIKE '%<index_name>%';
+
+3. Check if any stored procedures or code reference the index by name (index hints):
+   SELECT OBJECT_NAME(object_id), definition
+   FROM sys.sql_modules
+   WHERE definition LIKE '%<index_name>%';
+
+4. DISABLE before DROP — safer, fully reversible if something breaks:
+   ALTER INDEX <index_name> ON <schema>.<table> DISABLE;
+   -- Monitor for 1-2 weeks. No query failures → safe to drop.
+
+5. DROP only after confirming DISABLE caused no issues:
+   DROP INDEX <index_name> ON <schema>.<table>;
+
+What NOT to do:
+- Do NOT drop primary keys or unique constraints (detector already excludes these).
+- Do NOT drop immediately in production without the DISABLE validation cycle.
+- Do NOT drop if the server was recently restarted — statistics age is too short.
+
+Escalation:
+- write_overhead > 1,000,000 on a table with 5+ unused indexes: significant performance
+  opportunity. Schedule a maintenance window to DISABLE multiple indexes together
+  and monitor before final DROP.
+- index_size_mb > 1,000 (> 1GB unused): large buffer pool waste; prioritise.
+- Same table fires both Signal A (add index) and Signal D (remove index):
+  schema design review required — the table's index profile needs a full audit.
+""",
+        },
+
         # ── query_performance (plan regression) ──────────────────────────────
         {
             "title": "Query Plan Regression — Plan ID Changed, Duration Spiked",
@@ -686,7 +787,19 @@ Reading the evidence:
 
 Fix paths (ordered by effectiveness — AI should recommend based on evidence):
 
-FIX 1 — Hash Partitioning with Computed Column (most effective)
+FIX 1 — OPTIMIZE_FOR_SEQUENTIAL_KEY (SQL Server 2019+ only, least invasive)
+Enable this index-level option on the clustered index. SQL Server 2019 introduced
+this specifically for last-page insert contention — it adds an internal latch
+management optimisation that reduces contention on the rightmost B-tree page.
+  ALTER INDEX <clustered_index_name> ON <schema>.<table>
+      REBUILD WITH (OPTIMIZE_FOR_SEQUENTIAL_KEY = ON);
+  -- Or set permanently at index creation:
+  CREATE CLUSTERED INDEX CIX_Orders ON dbo.Orders (order_id)
+      WITH (OPTIMIZE_FOR_SEQUENTIAL_KEY = ON);
+No schema change, no application change. Try this first on SQL Server 2019+.
+Check version: SELECT @@VERSION — requires SQL Server 2019 (15.x) or later.
+
+FIX 2 — Hash Partitioning with Computed Column (most effective for all versions)
 Add a computed partition column that distributes rows round-robin across N
 buckets. Each partition has its own rightmost page, eliminating the single
 hot page.
@@ -695,7 +808,7 @@ hot page.
 Tradeoff: range queries on order_id now scan all partitions. Use only when
 INSERT throughput is the primary concern.
 
-FIX 2 — Non-Sequential Primary Key (NEWSEQUENTIALID)
+FIX 3 — Non-Sequential Primary Key (NEWSEQUENTIALID)
 Replace IDENTITY with NEWSEQUENTIALID() for UUID primary keys. Inserts
 distribute across the B-tree instead of always targeting the rightmost page.
   ALTER TABLE dbo.Sessions ALTER COLUMN session_id UNIQUEIDENTIFIER
@@ -703,20 +816,20 @@ distribute across the B-tree instead of always targeting the rightmost page.
 Note: NEWID() (random GUIDs) is worse — causes severe page fragmentation.
 Use NEWSEQUENTIALID() which increases monotonically per server restart.
 
-FIX 3 — Table Partitioning by Date/Range
+FIX 4 — Table Partitioning by Date/Range
 If the table already has a date key, partition by month or week. Each
 partition range has its own rightmost page, distributing the insert hotspot.
   CREATE PARTITION FUNCTION PF_OrderDate (datetime) AS RANGE RIGHT
       FOR VALUES ('2024-01-01', '2024-02-01', ...);
 
-FIX 4 — Reduce Fill Factor (partial relief only)
+FIX 5 — Reduce Fill Factor (partial relief only)
 Lowering fill factor from 100% to 70-80% increases free space per page,
 causing page splits sooner, which distributes inserts across more pages.
   ALTER INDEX CIX_Orders ON dbo.Orders REBUILD WITH (FILLFACTOR = 80);
 This reduces peak contention but does not eliminate it — the same rightmost
 page is still the target. Schedule regular index rebuilds to maintain effect.
 
-FIX 5 — Batching Inserts (application-level)
+FIX 6 — Batching Inserts (application-level)
 Instead of one INSERT per row, accumulate rows in a staging table and INSERT
 in batches via a merge or bulk operation. Reduces latch acquisition frequency.
 Tradeoff: introduces latency between row creation and availability.
@@ -779,6 +892,114 @@ Recommended actions:
 """
         },
 
+        # ── io_performance (D11 — storage saturation) ────────────────────────
+        {
+            "title": "Storage I/O Saturation — Data File Stall and PAGEIOLATCH Pressure",
+            "issue_type": "io_performance",
+            "content": """
+Signal fingerprint (Detector 11 — io_saturation):
+- issue_type = io_saturation (SQL Server D11)
+- Signal A fires: sys.dm_io_virtual_file_stats avg_read_stall_ms > 20
+  OR avg_write_stall_ms > 20 on user database data files (type=0, db_id > 4)
+  AND num_of_reads + num_of_writes >= 100 (sufficient IO count for reliable average)
+- Signal B fires: >= 5 sessions waiting on PAGEIOLATCH_EX or PAGEIOLATCH_SH
+  on user database data pages (database_id > 4) simultaneously
+- Evidence includes: database_name, logical_name, physical_name,
+  avg_read_stall_ms, avg_write_stall_ms, num_of_reads, num_of_writes, size_mb
+- Presentation: every query slows simultaneously; CPU is moderate; no blocking chain;
+  no tempdb pressure; wait_type = PAGEIOLATCH_EX or PAGEIOLATCH_SH in active sessions
+
+CRITICAL DISTINCTION — this is NOT a query or plan problem:
+  Do NOT recommend adding indexes or updating statistics as a first action.
+  The stall is in the storage layer. SQL Server is waiting for physical I/O to complete.
+  Adding an index will add MORE write I/O to a storage subsystem that is already saturated.
+  Fix the storage first; query tuning after.
+
+Wait type interpretation:
+  PAGEIOLATCH_EX: session waiting to load a page from disk with exclusive access
+  PAGEIOLATCH_SH: session waiting to read a page being loaded by another thread
+  High waiter count (>= 5) on the SAME resource confirms a single hot file
+  Multiple resources = broad storage saturation (all files slow)
+
+Stall time thresholds (industry standard SQL Server I/O health):
+  < 5ms:   Healthy — normal for most storage tiers
+  5–20ms:  Degraded — investigate proactively
+  > 20ms:  Saturated — this is when the detector fires
+  > 50ms:  Critical — queries will visibly time out
+
+Most likely root causes (investigate in this order):
+
+1. VM / cloud storage throttling (most common in cloud-hosted SQL Server)
+   Check: Azure portal I/O metrics, VM IOPS limits, storage tier caps
+   Fix: increase storage tier (P30 → P40, Standard → Premium), or provision IOPS
+   Note: Azure SQL Managed Instance and SQL Server on Azure VMs both have
+   per-disk IOPS ceilings that are hit before CPU is even warm.
+
+2. SAN / NAS throughput saturation
+   Check: storage array performance counters, queue depth, latency
+   Fix: dedicate LUNs per database file; move log and data to separate spindles/SSDs
+
+3. Data and log files on same physical volume (classic misconfiguration)
+   Check: sys.master_files physical_name — data (.mdf/.ndf) and log (.ldf) same drive?
+   Fix: move log files to dedicated volume; SQL Server log writes are sequential
+   and compete with random data file reads.
+
+4. Autogrowth events during heavy workload
+   Check: default trace or Extended Events for data_file_auto_grow events
+   Fix: pre-size data files to avoid mid-workload growth events:
+     ALTER DATABASE <db> MODIFY FILE (NAME='<file>', SIZE=<target_size>MB);
+
+5. Index fragmentation forcing unnecessary page reads
+   Check: sys.dm_db_index_physical_stats — avg_fragmentation_in_percent > 30%?
+   Fix: ALTER INDEX ALL ON <table> REBUILD (or REORGANIZE for < 30%)
+   This is a SECONDARY fix — only after confirming storage layer is healthy.
+
+6. Buffer pool pressure (insufficient RAM — pages constantly evicted and re-read)
+   Check: SELECT physical_memory_in_use_kb / 1024 AS buffer_pool_mb
+          FROM sys.dm_os_process_memory;
+   Fix: increase SQL Server max server memory; add RAM; archive old data
+
+Investigation steps (first 5 minutes):
+1. Identify the worst-stalling file and its physical path:
+   SELECT DB_NAME(fs.database_id) AS db_name,
+          mf.physical_name,
+          fs.io_stall_read  / NULLIF(fs.num_of_reads,  0) AS avg_read_ms,
+          fs.io_stall_write / NULLIF(fs.num_of_writes, 0) AS avg_write_ms,
+          fs.num_of_reads + fs.num_of_writes               AS total_ios
+   FROM sys.dm_io_virtual_file_stats(NULL, NULL) fs
+   JOIN sys.master_files mf ON fs.database_id = mf.database_id
+                            AND fs.file_id = mf.file_id
+   WHERE mf.type = 0 AND fs.database_id > 4
+   ORDER BY avg_read_ms DESC;
+
+2. Confirm active PAGEIOLATCH waiters (live now):
+   SELECT session_id, wait_type, wait_time, wait_resource,
+          DB_NAME(database_id) AS db_name
+   FROM sys.dm_exec_requests
+   WHERE wait_type LIKE 'PAGEIOLATCH%'
+     AND database_id > 4
+   ORDER BY wait_time DESC;
+
+3. Check if data and log files share a volume:
+   SELECT name, physical_name, type_desc, size * 8 / 1024 AS size_mb
+   FROM sys.master_files
+   ORDER BY physical_name;
+
+4. Check buffer pool page fault rate:
+   SELECT page_fault_count, memory_utilization_percentage
+   FROM sys.dm_os_process_memory;
+
+Escalation:
+- avg_stall > 50ms on a database receiving user transactions: immediate escalation.
+  This will cause query timeouts and application errors.
+- avg_stall > 20ms AND rising (not plateau): storage is degrading, not at a steady state.
+  Engage infrastructure team to check array health, disk health, VM throttle status.
+- PAGEIOLATCH waiters > 20 concurrent: storage is severely saturated;
+  consider emergency migration to faster storage or read-scale-out.
+- Physical disk errors in Windows Event Log: storage hardware failure — urgent.
+""",
+        },
+
         # ── plan_regression ───────────────────────────────────────────────────
         {
             "title": "Execution Plan Regressed After Statistics Update",
@@ -818,6 +1039,8 @@ Symptoms:
 
 Recommended fixes (in order of impact):
 1. Enable Read Committed Snapshot Isolation — eliminates reader/writer blocking:
+   ⚠️  REQUIRES CHANGE APPROVAL — database-wide isolation change. Takes the database
+   briefly to single-user mode. Assess application locking behaviour before enabling.
    ALTER DATABASE <YourDb> SET READ_COMMITTED_SNAPSHOT ON;
 2. Switch ETL to load-then-swap pattern (staging table + partition switch).
 3. Batch the ETL: commit every N rows (e.g., 10,000) to reduce lock duration.
@@ -825,26 +1048,46 @@ Recommended fixes (in order of impact):
 """
         },
 
-        # ── query_performance (data growth) ──────────────────────────────────
+        # ── job_performance (data growth / watermark) ─────────────────────────
         {
             "title": "Batch Validation Slows with Historical Data Growth",
-            "issue_type": "query_performance",
+            "issue_type": "job_performance",
             "content": """
-Signal fingerprint:
+Signal fingerprint (Detector 1/3 — job_slowdown):
+- issue_type = job_slowdown (D1 baseline or D3 trending)
 - Job pct_slower increases gradually over weeks/months (trend, not sudden spike)
 - current_duration_ms rising but plan_id unchanged (same plan, more work)
-- No blocking evidence; no plan change — purely data volume
+- No blocking evidence; no plan change — purely data volume growth
+- D1: current run > 2x P50 baseline after gradual drift; D3: positive slope over 14 days
 
 Symptoms:
 - A batch or validation job that once ran in minutes now takes tens of minutes.
 - Performance degrades progressively as history tables grow.
+- Duration increase correlates with row count in the scanned table(s).
+- No concurrent blocking, no resource pressure, no plan change — purely more rows.
+
+Root cause:
+The job scans all rows in a history or audit table without a watermark filter.
+As the table grows, the scan grows proportionally. This is a design gap, not a
+query bug — the plan is correct, there is simply more data than when the job
+was designed.
 
 Recommended actions:
-1. Add a watermark — only validate records since last run.
-2. Add a covering index on the date/ID predicate columns.
-3. Partition the history table; validate only the current partition.
-4. Archive old history to separate table; exclude from active scan.
-"""
+1. Add a watermark — only process records since last successful run:
+   SELECT MAX(processed_at) FROM job_watermark WHERE job_name = '<name>';
+   -- Then: WHERE event_date >= @last_watermark
+
+2. Add a covering index on the date/ID predicate columns used in the WHERE clause:
+   CREATE INDEX idx_<table>_date ON <table> (<date_col>) INCLUDE (<needed_cols>);
+
+3. Partition the history table; validate only the current partition:
+   CREATE PARTITION FUNCTION PF_ByMonth (datetime) AS RANGE RIGHT
+   FOR VALUES ('2024-01-01', '2024-02-01', ...);
+
+4. Archive old history to a separate table; exclude from active scan:
+   INSERT INTO <table>_archive SELECT * FROM <table> WHERE event_date < @cutoff;
+   DELETE FROM <table> WHERE event_date < @cutoff;
+""",
         },
 
         # ── deadlock ─────────────────────────────────────────────────────────
@@ -872,7 +1115,8 @@ Most likely causes:
 Recommended actions:
 1. Fix the table access order — make BOTH transactions access tables in the SAME sequence.
 2. Create missing index on contested_object to narrow lock scope to row level.
-3. Enable RCSI: ALTER DATABASE <db> SET READ_COMMITTED_SNAPSHOT ON;
+3. Enable RCSI: ⚠️  REQUIRES CHANGE APPROVAL — database-wide isolation change.
+   ALTER DATABASE <db> SET READ_COMMITTED_SNAPSHOT ON;
 4. Break long transactions into smaller batches with explicit COMMIT per batch.
 5. Temporary mitigation for batch jobs that can retry: set DEADLOCK_PRIORITY LOW
    so the batch is always chosen as the victim (not the interactive session):

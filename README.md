@@ -96,7 +96,8 @@ Primary support is SQL Server 2016+ on-premises and Managed Instance. PostgreSQL
 │   (read-only)        │    │                                     │
 │                      │◄───│  --engine sqlserver (default)       │
 │  SQL SERVER          │    │    12 Detectors (D1–D11, D14)       │
-│  sys.dm_exec_*       │    │    VIEW SERVER STATE only           │
+│  sys.dm_exec_*       │    │    VIEW SERVER STATE (base)         │
+│  ring buffers        │    │    + stats visibility for D9 E/G    │
 │  ring buffers        │    │                                     │
 │  job history (msdb)  │    │  --engine postgresql                │
 │                      │    │    11 Detectors (D2, D4–D13)        │
@@ -149,7 +150,7 @@ Primary support is SQL Server 2016+ on-premises and Managed Instance. PostgreSQL
 
 | Database | Engine | Role |
 |---|---|---|
-| Monitored SQL Server | SQL Server (your server) | **Evidence source only** — read-only DMV queries. `opsinsights_svc` needs only `VIEW SERVER STATE` + `SQLAgentReaderRole`. No table grants. Never written to. |
+| Monitored SQL Server | SQL Server (your server) | **Evidence source only** — read-only DMV queries. `opsinsights_svc` needs `VIEW SERVER STATE` + `SQLAgentReaderRole`. D9 Signals E and G additionally require `SELECT` on statistics columns (or `db_owner`/`db_ddladmin`) — without this they degrade silently to empty rowsets. Never written to. |
 | Monitored PostgreSQL | PostgreSQL (any target) | **Evidence source only** — read-only `pg_stat_*` views via `pg_monitor`. Never written to. |
 | `opsinsights_kb` on Neon | PostgreSQL + pgvector | **Log Capture + Knowledge Base** — ALL persistent storage: `incidents`, `alert_quality`, `job_history`, `query_metrics`, `snapshot_*` (6 tables), `runbooks`, `monitored_targets`, `schema_migrations`, `ingestion_watermarks`. All writes go here only. |
 
@@ -1129,9 +1130,12 @@ DEBUG=false                       # set true to print server/DB info at startup
 The monitored SQL Server is **read-only**. All data is stored in Neon PostgreSQL. The only SQL Server setup needed is granting two permissions to the service account:
 
 ```bash
-# Run as sysadmin — grants exactly what opsinsights_svc needs:
-#   VIEW SERVER STATE  — all DMV-based detectors (D1-D11)
+# Run as sysadmin — grants what opsinsights_svc needs for base mode:
+#   VIEW SERVER STATE  — all DMV-based detectors (D1-D14)
 #   SQLAgentReaderRole — ingest job history into Neon (D1, D3)
+# For full D9 Signal E/G (stale stats + sampled stats): also grant
+#   GRANT SELECT ON SCHEMA::dbo TO opsinsights_svc;
+#   -- or add to db_ddladmin role for the monitored database
 SQLCMD -S <server> -i SECURITY_login.sql
 ```
 
@@ -1290,7 +1294,7 @@ Quick reference — minimum permissions required:
 
 | Component | Where it runs | Permission needed |
 |---|---|---|
-| `detect_issues.py` + `collect_snapshots.py` (SQL Server) | Monitored SQL Server | `VIEW SERVER STATE` + `SQLAgentReaderRole` in msdb. No table grants. Never writes to SQL Server. |
+| `detect_issues.py` + `collect_snapshots.py` (SQL Server) | Monitored SQL Server | `VIEW SERVER STATE` + `SQLAgentReaderRole` in msdb (base mode — D1–D11, D14). D9 Signals E/G additionally need `SELECT` on statistics columns or `db_owner`/`db_ddladmin` — without this, stale-stats and sampled-stats signals degrade silently. No table grants. Never writes to SQL Server. |
 | `detect_issues.py` (PostgreSQL) | Monitored PostgreSQL | `pg_monitor` role only. No write permissions. |
 | All tools (storage) | Neon `opsinsights_kb` | Read/write on `public.*` tables |
 

@@ -94,14 +94,14 @@ def get_io_saturation_evidence(db_password: str) -> dict[str, pd.DataFrame]:
             DB_NAME(fs.database_id)                         AS database_name,
             mf.physical_name,
             mf.name                                         AS logical_name,
-            fs.io_stall_read / NULLIF(fs.num_of_reads, 0)  AS avg_read_stall_ms,
-            fs.io_stall_write / NULLIF(fs.num_of_writes, 0) AS avg_write_stall_ms,
+            fs.io_stall_read_ms / NULLIF(fs.num_of_reads, 0)  AS avg_read_stall_ms,
+            fs.io_stall_write_ms / NULLIF(fs.num_of_writes, 0) AS avg_write_stall_ms,
             fs.io_stall / NULLIF(fs.num_of_reads + fs.num_of_writes, 0)
                                                             AS avg_total_stall_ms,
             fs.num_of_reads,
             fs.num_of_writes,
-            fs.io_stall_read,
-            fs.io_stall_write,
+            fs.io_stall_read_ms,
+            fs.io_stall_write_ms,
             fs.size_on_disk_bytes / 1024 / 1024             AS size_mb
         FROM sys.dm_io_virtual_file_stats(NULL, NULL) fs
         JOIN sys.master_files mf

@@ -133,6 +133,7 @@ REQUIRED_RUNBOOK_TYPES: set[str] = {
     "cdc_log_pressure",
     "long_running_execution",   # D8 — shared across both engines
     "tempdb_pressure",          # D10 SQL Server
+    "hot_page_latch_contention", # D14 SQL Server
     # ── PostgreSQL runbook types (Phase 2) ───────────────────────────────
     "wal_replication",          # D7 PostgreSQL — WAL replication lag
     "pg_memory_pressure",       # D5 PostgreSQL — bgwriter signals
