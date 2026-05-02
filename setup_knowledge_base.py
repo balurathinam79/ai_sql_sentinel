@@ -901,6 +901,164 @@ Recommended actions:
 """
         },
 
+        # ── worker_thread_starvation (D16) ────────────────────────────────────
+        {
+            "title": "Worker Thread Starvation — THREADPOOL Exhaustion and Scheduler Work Queue Pressure",
+            "issue_type": "worker_thread_starvation",
+            "content": """
+Signal fingerprint (Detector 16 — worker_thread_starvation):
+- issue_type = worker_thread_starvation (SQL Server D16, live-only)
+- BOTH signals must be present to fire:
+  Signal A: sys.dm_os_waiting_tasks WHERE wait_type = 'THREADPOOL'
+            AND session_id IS NOT NULL AND session_id > 50
+            (live user tasks queued with no worker thread assigned)
+  Signal B: sys.dm_os_schedulers WHERE status = 'VISIBLE ONLINE'
+            AND scheduler_id < 255 WITH work_queue_count > 0
+            (tasks queued on at least one online scheduler)
+- Severity escalation: sat_pct (active_workers / current_workers) >= 0.85
+  on >= 25% of online schedulers = WARNING; >= 0.95 = CRITICAL
+- Description includes: waiter count, max wait duration, total work queue
+  depth, worker ceiling utilisation (total_active / max_workers_count),
+  parallel fan-out indicators, and blocking chain presence
+
+CRITICAL DISTINCTION — why D16 is separate from D2 (blocking) and D8 (long-running):
+  D2: detects LCK_M_* lock waits. A blocking chain may CAUSE worker starvation
+      but D2 alone does not confirm that the worker pool is exhausted.
+  D8: detects sessions already running for 30+ minutes. Worker starvation can
+      develop in 60-90 seconds — tasks waiting for a worker never appear in
+      dm_exec_requests at all, so D8's 30-minute gate misses this entirely.
+  D16: detects the server-wide concurrency failure itself — new work is queued
+       but cannot run. D16 identifies the outage state; D2 identifies the cause.
+
+What worker thread starvation looks like to operators:
+  - Queries submitted from the application never start executing
+  - SQL Agent jobs fail at the "starting" stage
+  - Login timeouts or connection errors despite modest CPU
+  - Error 17884: "New queries assigned to process on Node X have not been
+    picked up by a worker thread in the last 60 seconds"
+  - Error 8642: "Insufficient thread resources to start a parallel query"
+  - DAC (Dedicated Admin Connection) may be the only path to the server
+
+Root cause — why the worker pool exhausts:
+
+  ROOT CAUSE 1 — Blocking chain holding workers:
+    Workers assigned to blocked sessions remain allocated while the session
+    waits on a lock. A deep blocking chain (many sessions waiting on one head
+    blocker) can consume a large fraction of the pool. Identify using D2
+    signals fired concurrently with D16.
+    Diagnostic: SELECT blocking_session_id, COUNT(*) FROM sys.dm_exec_requests
+                 WHERE blocking_session_id > 0 GROUP BY blocking_session_id
+                 ORDER BY COUNT(*) DESC;
+
+  ROOT CAUSE 2 — Parallel query fan-out consuming the pool:
+    Each task in a parallel query requires one worker. MAXDOP = 0 (system
+    default) allows parallelism to consume up to (CPU cores - 1) workers per
+    query. Multiple concurrent parallel queries multiply this. The instance can
+    exhaust its worker pool at moderate CPU load.
+    Diagnostic: SELECT session_id, parallel_worker_count, dop, total_elapsed_time,
+                        DB_NAME(database_id) AS db_name
+                 FROM sys.dm_exec_requests
+                 WHERE session_id > 50
+                 ORDER BY parallel_worker_count DESC;
+
+  ROOT CAUSE 3 — Connection storm or leaked connections:
+    Each physical connection holds a session. Sessions use workers when active.
+    Applications that open connections and do not close/dispose them, or that
+    use per-user connection strings defeating pool reuse, can flood the instance
+    with thousands of sessions — many active at once during peak periods.
+    Diagnostic: SELECT program_name, host_name, COUNT(*) AS sessions,
+                        SUM(CASE WHEN status = 'sleeping' THEN 1 ELSE 0 END) AS sleeping
+                 FROM sys.dm_exec_sessions WHERE is_user_process = 1
+                 GROUP BY program_name, host_name ORDER BY sessions DESC;
+
+  ROOT CAUSE 4 — Availability Group redo worker consumption:
+    Each AG secondary database uses redo threads. Pre-SQL Server 2022,
+    up to 100 redo threads per instance are possible. The AG documentation
+    states that max AG workers = max_worker_threads - 40. Large AG estates
+    (many databases, many secondary replicas) can permanently consume a
+    significant portion of the pool, leaving insufficient capacity for queries.
+    Diagnostic: SELECT COUNT(*) AS ag_db_count FROM sys.availability_databases_cluster;
+    Check: SELECT max_workers_count FROM sys.dm_os_sys_info to understand ceiling.
+
+Investigation steps (first 5 minutes):
+1. Confirm current starvation state:
+   SELECT wt.session_id, wt.wait_duration_ms, er.blocking_session_id,
+          er.parallel_worker_count, er.dop, es.program_name
+   FROM sys.dm_os_waiting_tasks wt
+   LEFT JOIN sys.dm_exec_requests er ON wt.session_id = er.session_id
+   LEFT JOIN sys.dm_exec_sessions es ON wt.session_id = es.session_id
+   WHERE wt.wait_type = N'THREADPOOL' AND wt.session_id > 50
+   ORDER BY wt.wait_duration_ms DESC;
+
+2. Check scheduler queues and saturation:
+   SELECT scheduler_id, active_workers_count, current_workers_count,
+          work_queue_count, runnable_tasks_count,
+          CAST(active_workers_count AS float) / NULLIF(current_workers_count, 0) AS sat_pct
+   FROM sys.dm_os_schedulers
+   WHERE scheduler_id < 255 AND status = N'VISIBLE ONLINE'
+   ORDER BY work_queue_count DESC;
+
+3. Check worker ceiling:
+   SELECT max_workers_count, scheduler_count FROM sys.dm_os_sys_info;
+
+4. Identify largest worker consumers (parallel + blocking):
+   SELECT TOP 20 session_id, status, command, wait_type, blocking_session_id,
+          parallel_worker_count, dop, total_elapsed_time, cpu_time,
+          DB_NAME(database_id) AS db_name
+   FROM sys.dm_exec_requests WHERE session_id > 50
+   ORDER BY ISNULL(parallel_worker_count, 0) DESC, total_elapsed_time DESC;
+
+Emergency actions (in order — do not default to raising max worker threads):
+1. If the server is unreachable via normal connections, use DAC:
+   sqlcmd -S server -d master -A
+   (DAC uses scheduler 255 which is excluded from the worker pool)
+
+2. Identify and resolve the dominant root cause (do not skip this step):
+   - If ROOT CAUSE 1 (blocking): identify the head blocker session_id, evaluate
+     rollback cost, then: KILL <session_id>; (requires DBA approval)
+   - If ROOT CAUSE 2 (parallelism): identify the high-DOP queries and consider:
+     ALTER DATABASE SCOPED CONFIGURATION SET MAXDOP = <N>; -- immediate, no restart
+     Or use a Resource Governor workload group to cap parallelism.
+   - If ROOT CAUSE 3 (connection storm): work with the app team to throttle
+     the affected application node; fix connection close/dispose patterns.
+   - If ROOT CAUSE 4 (AG redo): check AG database count and redo thread usage;
+     may require instance resizing or architecture review.
+
+3. Do NOT raise max worker threads as a first action. This trades one failure
+   mode for potential RESOURCE_SEMAPHORE pressure (memory per thread increases
+   with thread count). Identify the root cause first.
+
+4. After resolving the root cause, confirm recovery:
+   SELECT SUM(work_queue_count) AS total_queued,
+          SUM(active_workers_count) AS total_active,
+          MAX(CAST(active_workers_count AS float) / NULLIF(current_workers_count, 0)) AS max_sat
+   FROM sys.dm_os_schedulers
+   WHERE scheduler_id < 255 AND status = N'VISIBLE ONLINE';
+   -- Healthy: total_queued = 0, max_sat < 0.80
+
+Permanent prevention:
+- Set MAXDOP: use the Microsoft recommendation (typically CPU count per NUMA node,
+  capped at 8-16 depending on topology). Do not leave MAXDOP = 0 in production.
+- Raise Cost Threshold for Parallelism from the default of 5. On modern hardware
+  with fast storage, 50-100 is a common starting point; tune to workload.
+- Fix connection hygiene: ensure all application connections are properly closed
+  and disposed. Avoid per-user or per-request connection string variations that
+  defeat ADO.NET pool reuse.
+- For AG-heavy estates: right-size the instance for the total AG database count
+  and redo workload. SQL Server 2022 improves parallel redo thread pooling.
+- Schedule and maintain index/statistics health to avoid plan regressions that
+  suddenly generate high-DOP queries.
+
+Escalation:
+- work_queue_count > 0 AND THREADPOOL waiters present: CRITICAL — new work is
+  not being serviced. Use DAC if normal access fails. Do not wait.
+- Error 17884 in SQL Server error log: CRITICAL — confirmed starvation event.
+- Error 8642: WARNING — parallel query could not start; may be early starvation.
+- AG database count > 50 on a standard-edition or small-core instance: review
+  worker budget urgently — persistent background consumption likely.
+""",
+        },
+
         # ── io_performance (D11 — storage saturation) ────────────────────────
         {
             "title": "Storage I/O Saturation — Data File Stall and PAGEIOLATCH Pressure",
@@ -2732,6 +2890,159 @@ Escalation:
         },
 
 
+        # ── pg_horizon_blocker (D15 — visibility horizon blocker) ─────────────
+        {
+            "title": "PostgreSQL Visibility Horizon Blocker — Stale Slots, Prepared Transactions, and MultiXact Exhaustion",
+            "issue_type": "pg_horizon_blocker",
+            "content": """
+Signal fingerprint (Detector 15 — pg_horizon_blocker):
+- issue_type = pg_horizon_blocker (PostgreSQL D15)
+- Signal A fires: pg_replication_slots WHERE age(xmin) > adaptive_slot_xmin_warn
+  OR age(catalog_xmin) > adaptive_slot_catalog_xmin_warn
+  Suppression: active = TRUE AND catalog_xmin IS NULL AND retained_wal_bytes < 512MB
+  (active slots with no old catalog_xmin and small WAL are advancing normally)
+  Note: NULL xmin is normal for physical slots and pre-decode logical slots
+- Signal B fires: pg_prepared_xacts WHERE age(transaction) > adaptive_prep_xid_warn
+  OR EXTRACT(EPOCH FROM (NOW() - prepared)) / 3600 >= 1 hour
+  If max_prepared_transactions = 0 (default), this signal never fires
+- Signal C fires: pg_class WHERE mxid_age(relminmxid) > adaptive_mxid_warn
+  (different counter from relfrozenxid — D13 does not see this)
+- Adaptive thresholds computed directly from autovacuum_freeze_max_age and
+  autovacuum_multixact_freeze_max_age — no static floor override
+
+CRITICAL DISTINCTION — why D15 and D13 must be read together:
+  D13 fires when XID age is rising (relfrozenxid).
+  D15 fires when something is preventing that age from being resolved.
+  If D13 is active AND D15 fires: address D15 objects first — autovacuum
+    cannot fix D13 no matter how aggressively it is tuned until D15 is cleared.
+  If only D15 fires: early warning before D13 wakes up.
+  If only D13 fires: autovacuum is behind but can self-recover with tuning.
+
+Root cause — the three visibility horizon blockers:
+
+  BLOCKER 1 — Stale replication slot (Signal A):
+    xmin         → prevents dead tuple cleanup across ALL user tables
+    catalog_xmin → can prevent cleanup of old catalog tuples and hold a
+                   very old global horizon, indirectly worsening vacuum
+                   and freeze pressure across the cluster
+    The slot persists and retains WAL independently of consumer state.
+    Active slots with small WAL retention and no old catalog_xmin are suppressed.
+
+  BLOCKER 2 — Forgotten prepared transaction (Signal B):
+    PREPARE TRANSACTION succeeded but the XA transaction manager crashed
+    or lost state. The originating session is gone; the prepared xact
+    persists in pg_prepared_xacts holding its xid indefinitely.
+    Robert Haas (pgsql-hackers): resolve prepared transactions before
+    any other anti-wraparound action.
+    If max_prepared_transactions = 0 (default), Signal B never fires.
+
+  BLOCKER 3 — MultiXact ID exhaustion (Signal C):
+    MXID has its own 2.1B wraparound limit separate from XID wraparound.
+    When exhausted: PostgreSQL can produce write failures or trigger emergency
+    anti-wraparound behaviour; exact symptoms vary by version and condition.
+    mxid_age(relminmxid) is NOT tracked by D13 (D13 tracks relfrozenxid).
+    Common cause: concurrent row-locking or FK-heavy workloads.
+
+Adaptive threshold interpretation:
+  adaptive_slot_xmin_warn        = autovacuum_freeze_max_age × 0.50
+  adaptive_slot_catalog_xmin_warn = autovacuum_freeze_max_age × 0.25
+  adaptive_mxid_warn             = autovacuum_multixact_freeze_max_age × 0.50
+  adaptive_mxid_crit             = autovacuum_multixact_freeze_max_age × 0.75
+  Thresholds are fractions of the configured ceiling with no static floor.
+  A cluster with default freeze_max_age=200M warns at 100M xmin_age.
+  A cluster tuned to 500M warns at 250M — same relative risk, different absolute.
+
+Fix paths — Signal A (stale replication slot):
+1. Identify the offending slot:
+   SELECT slot_name, slot_type, active, xmin, catalog_xmin,
+          age(xmin) AS xmin_age, age(catalog_xmin) AS cat_xmin_age,
+          inactive_since,
+          pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn) / 1e9 AS retained_gb
+   FROM pg_replication_slots
+   ORDER BY COALESCE(age(catalog_xmin), 0) DESC;
+
+2. Confirm the consumer is truly gone before taking action.
+   Do NOT drop a slot for a live consumer — it forces a replica rebuild/reseed:
+   SELECT * FROM pg_stat_replication WHERE application_name = '<name>';
+
+3. Candidate action after confirming consumer is gone:
+   SELECT pg_drop_replication_slot('<slot_name>');
+
+4. Prevention (PostgreSQL 17+):
+   idle_replication_slot_timeout = '15min'
+   max_slot_wal_keep_size = '20GB'
+
+5. Force checkpoint to accelerate catalog cleanup post-drop:
+   CHECKPOINT;
+
+Fix paths — Signal B (forgotten prepared transaction):
+1. Inspect all outstanding prepared transactions:
+   SELECT gid, prepared, owner, database, transaction AS xid,
+          age(transaction) AS xid_age,
+          ROUND(EXTRACT(EPOCH FROM (NOW() - prepared)) / 3600, 1) AS hours_old
+   FROM pg_prepared_xacts ORDER BY age(transaction) DESC;
+
+2. Determine intent from the XA transaction manager before acting.
+   Do not resolve without confirming intent — incorrect resolution can cause
+   data loss or break distributed transaction consistency.
+   Candidate action after confirming intent (outside a transaction block):
+   COMMIT PREPARED '<gid>';       -- only if work should be committed
+   ROLLBACK PREPARED '<gid>';     -- only if work should be abandoned
+   When XA manager is unreachable and data loss risk is accepted:
+   ROLLBACK PREPARED is the safer choice.
+
+3. Prevent recurrence — if 2PC is not a real application requirement:
+   max_prepared_transactions = 0  (requires server restart)
+
+Fix paths — Signal C (MultiXact ID exhaustion):
+1. Check MXID age across all tables:
+   SELECT c.oid::regclass AS relation,
+          mxid_age(c.relminmxid) AS mxid_age,
+          2100000000 - mxid_age(c.relminmxid) AS mxids_remaining,
+          pg_size_pretty(pg_total_relation_size(c.oid)) AS size
+   FROM pg_class c
+   WHERE c.relkind IN ('r', 'm', 't')
+   ORDER BY mxid_age(c.relminmxid) DESC LIMIT 10;
+
+2. Candidate action after DBA review — check autovacuum is running on the table:
+   SELECT schemaname, relname, last_autovacuum, last_autoanalyze,
+          n_dead_tup, n_live_tup
+   FROM pg_stat_user_tables
+   WHERE relname = '<table>';
+   If autovacuum is blocked or not running, identify the blocker before tuning.
+
+3. Consider table-level autovacuum settings only after DBA review:
+   -- Lower freeze age triggers autovacuum sooner for this table specifically
+   -- Lower cost delay allows autovacuum to run faster (more I/O pressure)
+   -- Do NOT apply these without reviewing table size and I/O capacity first
+   ALTER TABLE <schema>.<table> SET (
+       autovacuum_multixact_freeze_max_age = 50000000,
+       autovacuum_vacuum_cost_delay = 0
+   );
+
+4. Candidate VACUUM if autovacuum is unable to keep pace and DBA approves:
+   VACUUM ANALYZE <schema>.<table>;                    -- standard; lower impact
+   -- VACUUM FREEZE only if mxid_age is near the critical threshold:
+   VACUUM FREEZE ANALYZE <schema>.<table>;             -- higher I/O; plan a window
+   Schedule during low-traffic — VACUUM FREEZE on a large table spikes I/O.
+
+4. Investigate workload: high concurrent row-locking on the same rows
+   (SELECT FOR UPDATE, FK insert hot spots) creates excess MultiXacts.
+   Consider partitioning the hot table to spread MXID aging.
+
+Escalation:
+- Signal A, catalog_xmin_age > adaptive threshold: investigate urgently —
+  old catalog_xmin can worsen freeze pressure cluster-wide. Confirm consumer
+  state and drop slot if consumer is gone.
+- Signal A with D13 WRAPAROUND also active: address D15 first — autovacuum
+  cannot resolve D13 while the slot xmin is pinned.
+- Signal B with hours_old > 24: CRITICAL — orphaned prepared xact for > 1 day.
+  Escalate to XA transaction manager team immediately.
+- Signal C, mxid_age > adaptive_mxid_crit (75% of freeze max age): CRITICAL —
+  write failures imminent. Candidate: VACUUM FREEZE after confirming impact.
+""",
+        },
+
         # ── pg_table_bloat (D12 — MVCC dead tuple bloat) ──────────────────────
         {
             "title": "PostgreSQL Table Bloat — MVCC Dead Tuples Accumulating",
@@ -3015,6 +3326,7 @@ def verify_load():
         "long_running_execution",
         "tempdb_pressure",
         "hot_page_latch_contention",
+        "worker_thread_starvation",   # D16 — live THREADPOOL + scheduler queue
     }
 
     # ── PostgreSQL expected types ──────────────────────────────────────────────
@@ -3028,6 +3340,7 @@ def verify_load():
         "pg_io_performance",
         "pg_table_bloat",          # D12 — MVCC dead tuple bloat
         "pg_vacuum_lag",           # D13 — vacuum lag + XID wraparound
+        "pg_horizon_blocker",      # D15 — stale slots / prepared xacts / MXID
         "blocking",                # shared — same runbook serves both engines
         "long_running_execution",  # shared — engine-neutral severity scoring
     }

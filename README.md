@@ -50,7 +50,7 @@ At a high level, the system runs on a schedule (SQL Agent job or cron), reads DM
 
 The collected evidence is sanitised (login names hashed, host names redacted) and sent to the AI model alongside the closest matching runbooks retrieved via pgvector cosine similarity from a knowledge base of 32 expert-written troubleshooting guides. When multiple detectors fire concurrently, compound runbooks are promoted deterministically — ensuring the AI receives "why these signals together mean X" guidance, not just individual-signal advice. Each issue produces a structured JSON response with root cause, confidence score, evidence list, and executable SQL steps. Everything is stored in PostgreSQL for incident tracking and trend analysis.
 
-Primary support is SQL Server 2016+ on-premises and Managed Instance. PostgreSQL 10+ is fully supported across 11 detectors including table bloat and XID wraparound risk. Azure SQL Database is validated separately — some DMVs and permissions differ from on-premises.
+Primary support is SQL Server 2016+ on-premises and Managed Instance. PostgreSQL 10+ is fully supported across 12 detectors including table bloat, XID wraparound risk, and visibility horizon blockers (stale replication slots, prepared transactions, MultiXact exhaustion). Azure SQL Database is validated separately — some DMVs and permissions differ from on-premises.
 
 ---
 
@@ -59,7 +59,7 @@ Primary support is SQL Server 2016+ on-premises and Managed Instance. PostgreSQL
 1. [Architecture Overview](#1-architecture-overview)
 2. [Project Structure](#2-project-structure)
 3. [Full Execution Flow](#3-full-execution-flow)
-4. [The 14 Detectors](#4-the-14-detectors)
+4. [The 16 Detectors](#4-the-16-detectors)
 5. [Alert Quality — Phase 1 & 2](#5-alert-quality--phase-1--2)
 6. [The AI Analysis Pipeline](#6-the-ai-analysis-pipeline)
 7. [Historical Mode — `--date` and `--date-range`](#7-historical-mode----date-and---date-range)
@@ -95,12 +95,12 @@ Primary support is SQL Server 2016+ on-premises and Managed Instance. PostgreSQL
 │   MONITORED SOURCES  │    │   DETECTION ENGINE                  │
 │   (read-only)        │    │                                     │
 │                      │◄───│  --engine sqlserver (default)       │
-│  SQL SERVER          │    │    12 Detectors (D1–D11, D14)       │
+│  SQL SERVER          │    │    13 Detectors (D1–D11, D14, D16)  │
 │  sys.dm_exec_*       │    │    VIEW SERVER STATE (base)         │
 │  ring buffers        │    │    + stats visibility for D9 E/G    │
 │  ring buffers        │    │                                     │
 │  job history (msdb)  │    │  --engine postgresql                │
-│                      │    │    11 Detectors (D2, D4–D13)        │
+│                      │    │    12 Detectors (D2, D4–D15)        │
 │  PostgreSQL          │    │    pg_monitor role only             │
 │  pg_stat_*           │    │                                     │
 │  pg_stat_statements  │    │  Both engines share:                │
@@ -166,7 +166,7 @@ AI_SQL_Analyzer/                    ← project root
 ├── setup_knowledge_base.py         ← One-time: load runbooks into PostgreSQL
 ├── preflight_setup.py              ← Validates setup, applies schema migrations
 ├── notify.py                       ← Optional: Slack / email alerts
-├── run_tests.py                    ← Test runner (477 tests, no DB required)
+├── run_tests.py                    ← Test runner (532 tests, no DB required)
 ├── requirements.txt                ← Python dependencies
 ├── .env                            ← Credentials (never commit)
 ├── .gitignore
@@ -174,7 +174,7 @@ AI_SQL_Analyzer/                    ← project root
 │
 ├── docs/
 │   ├── CHANGES.md               ← Version history — what changed in each release and why
-│   ├── TESTING.md               ← Test suite guide — all 477 tests, how to run, what each covers
+│   ├── TESTING.md               ← Test suite guide — all 532 tests, how to run, what each covers
 │   └── LLM_PROMPT_STRUCTURE.md  ← Field-by-field annotation of what the AI receives
 │
 ├── database/sqlserver/             ← Idempotent migration scripts (run in order)
@@ -207,6 +207,10 @@ AI_SQL_Analyzer/                    ← project root
 │   ├── test_tempdb_pressure.py     ← 70 tests: D10 all four signals (A/B/C/D), file capacity, net growth
 │   ├── test_io_saturation.py       ← 30 tests: D11 read/write stall thresholds, PAGEIOLATCH
 │   ├── test_pg_maintenance.py      ← 46 tests: D12 table bloat + D13 vacuum lag + XID wraparound
+│   ├── test_pg_horizon_blocker.py  ← D15 tests: Signal A/B/C pattern detection, description builder,
+│   │                                  D13 correlation escalation, suppression logic, constants
+│   ├── test_worker_thread_starvation.py ← D16 tests: THREADPOOL+queue firing logic, signal isolation,
+│   │                                  scheduler saturation, description builder, constants
 │   ├── test_integration_demo.py    ← 20 tests: end-to-end AI pipeline (skips without key)
 │   └── fixtures/
 │       └── demo_incidents.py       ← 7 synthetic incidents for --demo and integration tests
@@ -219,7 +223,7 @@ AI_SQL_Analyzer/                    ← project root
     │   ├── connections.py          ← connect_to_sql_server(), connect_monitored_postgres_from_ctx(), connect_postgres()
     │   ├── sqlserver_live.py       ← SQL Server live DMV collectors (D1-D11)
     │   ├── sqlserver_snapshots.py  ← SQL Server historical snapshot readers
-    │   ├── postgresql_live.py      ← PostgreSQL live evidence collectors (D2-D11, D12/D13)
+    │   ├── postgresql_live.py      ← PostgreSQL live evidence collectors (D2-D11, D12/D13/D15)
     │   ├── postgresql_snapshots.py ← PostgreSQL historical snapshot readers
     │   ├── repository.py           ← Neon repository: insert_snapshot_*, ensure_target_registered_from_ctx()
     │   └── target_context.py       ← TargetContext dataclass — host, engine, credentials, capability flags
@@ -236,7 +240,12 @@ AI_SQL_Analyzer/                    ← project root
     │   ├── io_saturation.py        ← get_io_saturation_evidence(), detect_io_saturation_pattern() — D11
     │   ├── hot_page_latch.py       ← get_hot_page_latch_evidence(), detect_hot_page_latch_pattern() — D14
     │   │                              PAGELATCH_EX/SH on user-database pages (not tempdb, not I/O latches)
-    │   └── pg_maintenance.py       ← D12/D13 (PostgreSQL only): table bloat + vacuum lag + XID wraparound
+    │   ├── worker_thread_starvation.py ← get_worker_thread_starvation_evidence(), detect/build — D16
+    │   │                              THREADPOOL waiters + scheduler work_queue_count + sat_pct
+    │   ├── pg_maintenance.py       ← D12/D13 (PostgreSQL only): table bloat + vacuum lag + XID wraparound
+    │   └── pg_horizon_blocker.py   ← D15 (PostgreSQL only): visibility horizon blocker — stale replication
+    │                                  slots (xmin/catalog_xmin pinning), forgotten prepared transactions,
+    │                                  and MultiXact ID (MXID) exhaustion risk
     ├── ai/
     │   ├── client.py               ← Claude client (delegates to LLMClient)
     │   ├── llm_client.py           ← LLMClient — provider-agnostic (anthropic/openai)
@@ -308,7 +317,7 @@ EVIDENCE COLLECTION (once, shared across all detectors)
       ├─ Sanitized immediately via sanitize_server_context()
       └─ Returns empty DataFrame in historical mode (no snapshot table for this)
 
-DETECTOR PHASE (11 detectors run sequentially)
+DETECTOR PHASE (12 detectors run sequentially)
   │
   ├─ DETECTOR 1 — find_slow_jobs()                      [detectors/jobs.py]
   │   ├─ SQL: compare last-24h AVG duration vs P50 median of days -30 to -7
@@ -495,6 +504,19 @@ DETECTOR PHASE (11 detectors run sequentially)
       ├─ Evidence includes: wait_resource, database_name, object_name, index_name,
       │   index_type_desc, page_type, waiter_count, max_wait_ms
       └─ register_issue(issues, "hot_page_latch_contention", resource_df=hpl_combined)
+  │
+  └─ DETECTOR 16 — get_worker_thread_starvation_evidence()  [detectors/worker_thread_starvation.py]
+      ├─ Live-only — sys.dm_os_waiting_tasks + sys.dm_os_schedulers reflect current instant
+      ├─ Fires only when BOTH signals present simultaneously (prevents transient ramp-up false positives):
+      │   Signal A: sys.dm_os_waiting_tasks WHERE wait_type = 'THREADPOOL'
+      │             AND session_id IS NOT NULL AND session_id > 50
+      │   Signal B: sys.dm_os_schedulers WHERE status = 'VISIBLE ONLINE' AND scheduler_id < 255
+      │             WITH work_queue_count > 0 on at least one scheduler
+      ├─ Severity escalation: sat_pct (active_workers / current_workers) >= 0.85 on >= 25% of schedulers
+      ├─ Evidence includes: waiter count, max_wait_ms, total work_queue depth,
+      │   parallel_worker_count (parallel fan-out indicator), blocking_session_id (blocking chain),
+      │   max_workers_count from sys.dm_os_sys_info (instance ceiling context)
+      └─ register_issue(issues, "worker_thread_starvation", resource_df=wts_combined)
 
 SUPPRESSION PHASE (Phase 1 — per issue, before any AI call)
   │
@@ -503,7 +525,8 @@ SUPPRESSION PHASE (Phase 1 — per issue, before any AI call)
       │   .env: MAINTENANCE_WINDOW_START=02:00, MAINTENANCE_WINDOW_END=04:00
       │   Supports midnight-crossing windows (e.g. 22:00–02:00)
       │   Exempt (always fire): deadlock, memory_pressure, cpu_pressure,
-      │   tempdb_pressure, io_saturation, hot_page_latch_contention
+      │   tempdb_pressure, io_saturation, hot_page_latch_contention,
+      │   worker_thread_starvation
       ├─ Rule 2: KNOWN_SLOW_JOBS — permanent suppression for listed job names
       │   .env: SUPPRESS_JOB_NAMES=MonthEnd_Recon,Annual_Archival (case-insensitive)
       │   Applied only to job_slowdown and contention_lock_blocking (not server-wide)
@@ -544,7 +567,7 @@ STORAGE PHASE
 
 ---
 
-## 4. The 14 Detectors
+## 4. The 16 Detectors
 
 | # | Name | Trigger | Evidence Source | Synthetic Job Name |
 |---|---|---|---|---|
@@ -560,8 +583,10 @@ STORAGE PHASE
 | 10 | tempdb Pressure | Session ≥ 500MB spill (Signal A), OR version store ≥ 10GB (Signal A), OR ≥ 3 PAGELATCH waiters on alloc pages (Signal B), OR any data file ≥ 85% used (Signal C), OR session holding ≥ 100MB net (Signal D) | `sys.dm_db_session_space_usage` + `sys.dm_tran_version_store_space_usage` + `sys.dm_exec_requests` + `sys.dm_db_file_space_usage` + `tempdb.sys.database_files` | `TEMPDB_PRESSURE` |
 | 11 | Storage I/O Saturation | Data file read or write stall > 20ms avg per IO, OR ≥ 5 PAGEIOLATCH_EX/SH waiters on user database data pages | `sys.dm_io_virtual_file_stats` + `sys.dm_exec_requests` | `IO_SATURATION` |
 | D14 | Hot Page Latch Contention (SQL Server) | ≥ 3 concurrent `PAGELATCH_EX`/`PAGELATCH_SH` waiters on the **same** user-database page (`wait_resource NOT LIKE '2:%'`, `database_id > 4`, `wait_duration_ms ≥ 100`). Resolves page to object/index name via `sys.dm_os_buffer_descriptors`. | `sys.dm_os_waiting_tasks` + `sys.dm_exec_requests` + `sys.dm_os_buffer_descriptors` + `sys.indexes` | `HOT_PAGE_LATCH` |
+| D16 | Worker Thread Starvation **(SQL Server)** | Live `THREADPOOL` waiters (`session_id > 50`, `IS NOT NULL`) **AND** `work_queue_count > 0` on any `VISIBLE ONLINE` scheduler (`scheduler_id < 255`) — both required. Severity escalation: `sat_pct ≥ 0.85` on ≥ 25% of online schedulers. Evidence includes parallel fan-out (`parallel_worker_count`) and blocking chain indicators. | `sys.dm_os_waiting_tasks` + `sys.dm_os_schedulers` + `sys.dm_exec_requests` + `sys.dm_os_sys_info` | `WORKER_THREAD_STARVATION` |
 | D12 | Table Bloat **(PostgreSQL only)** | dead_pct ≥ 20% AND table ≥ 50k rows AND ≥ 50MB AND ≥ 10k writes — MVCC dead tuple accumulation | `pg_stat_user_tables.n_dead_tup` | `TABLE_BLOAT` |
 | D13 | Vacuum Lag + XID Wraparound **(PostgreSQL only)** | Sub-A: n_mod_since_analyze > 10% AND hours_since_analyze > 48h. Sub-B: age(relfrozenxid) > 500M XIDs (CRITICAL: > 1.5B) | `pg_stat_user_tables` + `pg_class.relfrozenxid` | `VACUUM_LAG` |
+| D15 | Visibility Horizon Blocker **(PostgreSQL only)** | Signal A: replication slot `age(xmin)` or `age(catalog_xmin)` above adaptive threshold (50%/25% of `autovacuum_freeze_max_age`). Signal B: `pg_prepared_xacts` xid_age > 25% of freeze age OR waiting > 1h. Signal C: `mxid_age(relminmxid)` > 50% of `autovacuum_multixact_freeze_max_age`. Adaptive: thresholds computed from `pg_settings`. | `pg_replication_slots` + `pg_prepared_xacts` + `pg_class.relminmxid` + `pg_settings` | `HORIZON_BLOCKER` |
 
 ### Detector 3 — Trending Jobs: the slope calculation
 
@@ -701,7 +726,7 @@ Phase 1 added suppression rules. Phase 2 added measurement. Together they answer
 
 | Rule | `.env` setting | Behaviour |
 |---|---|---|
-| Maintenance window | `MAINTENANCE_WINDOW_START=02:00`, `MAINTENANCE_WINDOW_END=04:00` | Suppresses non-critical alerts; supports midnight-crossing windows. Critical types (`deadlock`, `memory_pressure`, `cpu_pressure`, `tempdb_pressure`, `io_saturation`, `hot_page_latch_contention`) are exempt and always fire. |
+| Maintenance window | `MAINTENANCE_WINDOW_START=02:00`, `MAINTENANCE_WINDOW_END=04:00` | Suppresses non-critical alerts; supports midnight-crossing windows. Critical types (`deadlock`, `memory_pressure`, `cpu_pressure`, `tempdb_pressure`, `io_saturation`, `hot_page_latch_contention`, `worker_thread_starvation`) are exempt and always fire. |
 | Known slow jobs | `SUPPRESS_JOB_NAMES=MonthEnd_Recon,Annual_Archival` | Case-insensitive; job-scoped detectors only |
 | Cooldown | `SUPPRESS_COOLDOWN_MINUTES=120` | Per job+type pair; set 0 to disable |
 | Minimum threshold | `D1_MIN_PCT_SLOWER=0`, `D8_MIN_SCORE=3` | Raises alert floor above detector minimum |
@@ -858,6 +883,7 @@ ISSUE_TYPE_TO_RUNBOOK_TYPE = {
     "tempdb_pressure":          ["tempdb_pressure", "io_performance"],     # D10
     "io_saturation":            "io_performance",                           # D11
     "hot_page_latch_contention": "hot_page_latch_contention",              # D14 SQL Server
+    "worker_thread_starvation":  "worker_thread_starvation",               # D16 SQL Server
 }
 
 # PostgreSQL runbook mapping (engine=postgresql path)
@@ -873,6 +899,7 @@ PG_ISSUE_TYPE_TO_RUNBOOK_TYPE = {
     "io_saturation":            "pg_io_performance",
     "pg_table_bloat":           "pg_table_bloat",   # D12
     "pg_vacuum_lag":            "pg_vacuum_lag",    # D13
+    "pg_horizon_blocker":       "pg_horizon_blocker", # D15
 }
 ```
 
@@ -1010,6 +1037,7 @@ signals together mean X" guidance alongside the individual-signal runbooks.
 | `tempdb_pressure` | tempdb Pressure — Spills, Version Store, Allocation Contention, File Capacity, and Growth |
 | `io_performance` | Storage I/O Saturation — Data File Stall and PAGEIOLATCH Pressure |
 | `hot_page_latch_contention` | Hot Page / Last-Page Insert Latch Contention — PAGELATCH_EX on User Database Pages |
+| `worker_thread_starvation` | Worker Thread Starvation — THREADPOOL Exhaustion and Scheduler Work Queue Pressure |
 | **PostgreSQL runbooks** | |
 | `wal_replication` | WAL Replication Lag — Replica Behind and Inactive Slot Risk |
 | `wal_replication` † | WAL Replication Lag Driven by Table Bloat — VACUUM Before Tuning Replication |
@@ -1020,6 +1048,7 @@ signals together mean X" guidance alongside the individual-signal runbooks.
 | `pg_io_performance` | PostgreSQL I/O Saturation — Cache Miss Ratio and bgwriter Pressure |
 | `pg_table_bloat` | PostgreSQL Table Bloat — MVCC Dead Tuples Accumulating |
 | `pg_vacuum_lag` | PostgreSQL Vacuum Lag — Autovacuum Behind Schedule or XID Wraparound Risk |
+| `pg_horizon_blocker` | PostgreSQL Visibility Horizon Blocker — Stale Slots, Prepared Transactions, and MultiXact Exhaustion |
 
 ---
 
@@ -1296,7 +1325,7 @@ Quick reference — minimum permissions required:
 
 | Component | Where it runs | Permission needed |
 |---|---|---|
-| `detect_issues.py` + `collect_snapshots.py` (SQL Server) | Monitored SQL Server | `VIEW SERVER STATE` + `SQLAgentReaderRole` in msdb (base mode — D1–D11, D14). D9 Signals E/G additionally need `SELECT` on statistics columns or `db_owner`/`db_ddladmin` — without this, stale-stats and sampled-stats signals degrade silently. No table grants. Never writes to SQL Server. |
+| `detect_issues.py` + `collect_snapshots.py` (SQL Server) | Monitored SQL Server | `VIEW SERVER STATE` + `SQLAgentReaderRole` in msdb (base mode — D1–D11, D14, D16). D9 Signals E/G additionally need `SELECT` on statistics columns or `db_owner`/`db_ddladmin` — without this, stale-stats and sampled-stats signals degrade silently. No table grants. Never writes to SQL Server. |
 | `detect_issues.py` (PostgreSQL) | Monitored PostgreSQL | `pg_monitor` role only. No write permissions. |
 | All tools (storage) | Neon `opsinsights_kb` | Read/write on `public.*` tables |
 
@@ -1315,10 +1344,10 @@ Quick reference:
 ```bash
 # Run all tests — no database or API key required
 python run_tests.py
-# Expected: 477 tests, 0 failures
+# Expected: 532 tests, 0 failures
 ```
 
-477 tests across 14 test files covering all detectors, suppression rules, AI validation, sanitisation, preflight checks, quality metrics, runbook retrieval, and correlation logic. The 11 integration tests that make real API calls are automatically skipped unless `ANTHROPIC_API_KEY` is set (466 run without credentials).
+532 tests across 15 test files covering all detectors, suppression rules, AI validation, sanitisation, preflight checks, quality metrics, runbook retrieval, and correlation logic. The 11 integration tests that make real API calls are automatically skipped unless `ANTHROPIC_API_KEY` is set (466 run without credentials).
 
 See `docs/TESTING.md` for the full per-file breakdown, keyword filter usage, and guidance on adding tests for new detectors.
 
@@ -1364,9 +1393,10 @@ See `docs/TESTING.md` for the full per-file breakdown, keyword filter usage, and
 | `AI_SQL_Analyzer.detectors.tempdb_pressure` | `get_tempdb_pressure_evidence(db_password)` → dict with keys session_usage/page_latches/file_space/net_growth; `detect_tempdb_pressure_pattern(session_usage_df, pagelatch_df, file_space_df, net_growth_df)` — D10 Signals A/B/C/D; `build_tempdb_pressure_description(...)` — 4-signal description builder. Constants: `SESSION_TEMPDB_MB_THRESHOLD=500`, `VERSION_STORE_MB_CRITICAL=10_000`, `PAGELATCH_WAITER_THRESHOLD=3`, `TEMPDB_FILE_PCT_CRITICAL=85`, `NET_GROWTH_MB_THRESHOLD=100` |
 | `AI_SQL_Analyzer.detectors.io_saturation` | `get_io_saturation_evidence(db_password)` → dict with keys file_stats/page_latches; `detect_io_saturation_pattern(file_stats_df, pageiolatch_df)` — D11 Signals A/B; `build_io_saturation_description(...)` — uses `worst.get('database_name') or worst.get('db_name', '?')` for dual-engine compatibility. Constants: `READ_STALL_MS_THRESHOLD=20`, `WRITE_STALL_MS_THRESHOLD=20`, `PAGEIOLATCH_WAITER_THRESHOLD=5`, `MIN_IO_COUNT=100` |
 | `AI_SQL_Analyzer.detectors.hot_page_latch` | `get_hot_page_latch_evidence(db_password)` → dict with keys hot_pages/waiters; `detect_hot_page_latch_pattern(hot_page_df)` — D14; `build_hot_page_latch_description(hot_page_df, waiters_df)`. Constants: `HOT_PAGE_WAITER_THRESHOLD=3`, `HOT_PAGE_WAIT_MS_MIN=100`. Note: `sys.indexes` is current-DB scoped — `index_name` NULL for pages in other databases; `OBJECT_NAME(object_id, database_id)` two-arg form resolves `object_name` cross-database correctly. |
+| `AI_SQL_Analyzer.detectors.worker_thread_starvation` | `get_worker_thread_starvation_evidence(db_password)` → dict with keys waiters/schedulers/sys_info; `detect_worker_thread_starvation_pattern(waiters_df, schedulers_df)` — D16, requires BOTH THREADPOOL waiters AND work_queue_count > 0; `build_worker_thread_starvation_description(waiters_df, schedulers_df, sys_info_df)`. Constants: `THREADPOOL_WAITER_THRESHOLD=1`, `SAT_WARN_PCT=0.85`, `SAT_CRIT_PCT=0.95`, `SAT_SCHEDULER_MIN_PCT=0.25`. Scheduler filter: `status = 'VISIBLE ONLINE' AND scheduler_id < 255`. |
 | `AI_SQL_Analyzer.persistence.storage` | **Group A.** `extract_json_object(text)` — pure JSON parser; `_validate_ai_response(result)` — schema enforcement, confidence normalisation; `_get_severity_score(issue)` — D8 severity extractor; `store_incident(...)` — INSERT public.incidents (Neon PG); `_record_alert_quality(...)` — INSERT public.alert_quality (Neon PG); `validate_schema(...)` — validates Neon PG schema |
 | `AI_SQL_Analyzer.knowledge_base.incident_memory` | **Group B.** `fetch_recent_incidents_for_job(job_name, ...)` — DB read, cross-incident memory; `summarize_job_memory(job_name, df, lookback_days)` — pure, formats history for prompt; `summarize_this_run(issues)` — pure, formats run context |
-| `AI_SQL_Analyzer.quality.suppression` | `should_suppress(issue, recent_incidents)` → (bool, reason_str) — 4 rules, pure function, no DB calls. `_CRITICAL_TYPES` exempts deadlock/memory/cpu/tempdb/io/hot_page_latch from maintenance window suppression. |
+| `AI_SQL_Analyzer.quality.suppression` | `should_suppress(issue, recent_incidents)` → (bool, reason_str) — 4 rules, pure function, no DB calls. `_CRITICAL_TYPES` exempts deadlock/memory/cpu/tempdb/io/hot_page_latch/worker_thread_starvation from maintenance window suppression. |
 | `AI_SQL_Analyzer.quality.metrics` | `compute_quality_report(conn, lookback_days)` → dict; `print_quality_report(conn, lookback_days)` |
 | `AI_SQL_Analyzer.quality.feedback` | `record_feedback(conn, incident_id, result, notes)` — operator labelling |
 | `AI_SQL_Analyzer.ai.client` | `_init_ai_client()` — validates key, creates Anthropic client (once); `call_claude_with_retries(...)` — delegates to LLMClient |
@@ -1379,6 +1409,7 @@ See `docs/TESTING.md` for the full per-file breakdown, keyword filter usage, and
 | `AI_SQL_Analyzer.utils.validation` | `querymetrics_has_jobname_column(conn)` — schema guard for Query Store integration |
 | `AI_SQL_Analyzer.detectors.index_pressure` | `get_index_pressure_evidence_sqlserver()`, `get_index_pressure_evidence_postgresql()`, `detect_index_pressure_pattern()`, `build_index_pressure_description()` — D9 Signal D |
 | `AI_SQL_Analyzer.detectors.pg_maintenance` | `get_pg_table_bloat_evidence()`, `detect_table_bloat_pattern()`, `build_table_bloat_description()` — D12; `get_pg_vacuum_lag_evidence()`, `detect_vacuum_lag_pattern()`, `build_vacuum_lag_description()` — D13 |
+| `AI_SQL_Analyzer.detectors.pg_horizon_blocker` | `get_pg_horizon_blocker_evidence(ctx)` → dict with keys stale_slots/prepared_xacts/mxid_risk_tables/settings; `detect_pg_horizon_blocker_pattern(evidence, vac_df=None)` — D15 Signals A/B/C; `build_pg_horizon_blocker_description(evidence, vac_df=None)` — D13 correlation escalation. Adaptive thresholds from `autovacuum_freeze_max_age` + `autovacuum_multixact_freeze_max_age`. Signal A suppresses active slots with `catalog_xmin IS NULL` and small WAL retention. |
 | `AI_SQL_Analyzer.data_sources.postgresql_live` | `get_pg_blocking_evidence()`, `get_pg_lock_chain_evidence()`, `get_pg_memory_evidence()`, `get_pg_cpu_evidence()` (+ cpu_from_statements P5), `get_pg_wal_replication_evidence()`, `get_pg_long_running_evidence()`, `get_pg_query_intelligence_evidence()` (Signals A–E; Signal F is SQL Server only — Query Store plan XML not available in PostgreSQL), `get_pg_temp_usage_evidence()`, `get_pg_io_saturation_evidence()`, `get_pg_cross_database_pressure()` |
 | `AI_SQL_Analyzer.data_sources.repository` | `ensure_target_registered_from_ctx()`, `insert_snapshot_blocking()`, `insert_snapshot_memory()`, `insert_snapshot_cpu()`, `insert_snapshot_replication_lag()` |
 | `tests/fixtures/demo_incidents.py` | `get_demo_issues()` → list[dict]; `DEMO_INCIDENTS` — 7 synthetic incidents for `--demo` and integration tests |
@@ -1414,14 +1445,17 @@ separately because PostgreSQL system views are structurally different from SQL S
                            ├── D10 get_pg_temp_usage_evidence()      pg_stat_database.temp_bytes
                            ├── D11 get_pg_io_saturation_evidence()   pg_statio_user_tables cache miss
                            ├── D12 get_pg_table_bloat_evidence()     n_dead_tup / n_live_tup bloat ratio
-                           └── D13 get_pg_vacuum_lag_evidence()      autovacuum lag + XID wraparound risk
+                           ├── D13 get_pg_vacuum_lag_evidence()      autovacuum lag + XID wraparound risk
+                           └── D15 get_pg_horizon_blocker_evidence() stale slot xmin/catalog_xmin · prepared
+                                                                       xacts · mxid_age(relminmxid) — adaptive
+                                                                       thresholds from pg_settings · D13 correlation
 ```
 
 ### Two-Connection Model
 
 | Connection | Used for | Credentials |
 |---|---|---|
-| Monitored target | Read-only evidence collection (all 11 detectors) | `opsinsights_monitor` with `pg_monitor` role |
+| Monitored target | Read-only evidence collection (all 12 detectors) | `opsinsights_monitor` with `pg_monitor` role |
 | Neon repository | Write incidents, read runbooks, store snapshots | `opsinsights_ro` (read), `opsinsights_admin` (write) |
 
 The monitored target connection is **never** used for writes. The `pg_monitor` role
@@ -1467,6 +1501,32 @@ Two independent sub-signals:
   PostgreSQL forces `VACUUM FREEZE` which blocks all writes on that table until complete.
   This is the failure mode behind the Sentry, Mailchimp, and Figma production outages.
 
+**D15 — pg_horizon_blocker** (`AI_SQL_Analyzer/detectors/pg_horizon_blocker.py`)
+
+Root-cause complement to D13. D13 fires when XID age is rising. D15 fires when a separate object
+is *preventing* autovacuum from resolving it — making D13's risk inevitable regardless of tuning.
+When both D13 and D15 fire together, D15 is addressed first.
+
+Three signals, all querying catalog views available to `pg_monitor`:
+
+- **Signal A — Stale replication slot xmin/catalog_xmin pinning:** fires when `age(xmin)` exceeds
+  50% of `autovacuum_freeze_max_age` OR `age(catalog_xmin)` exceeds 25% of that setting.
+  `xmin` prevents dead tuple cleanup across all tables. `catalog_xmin` can hold a very old global
+  horizon and worsen freeze pressure cluster-wide. Active slots with small WAL retention and no old
+  `catalog_xmin` are suppressed (noise control — they are advancing normally).
+
+- **Signal B — Forgotten prepared transaction:** fires when `pg_prepared_xacts` contains a row with
+  `age(transaction)` > 25% of `autovacuum_freeze_max_age` OR waiting > 1 hour. The originating
+  session is gone; the prepared xact persists silently holding its `xid`. If
+  `max_prepared_transactions = 0` (the PostgreSQL default), this signal never fires.
+
+- **Signal C — MultiXact ID (MXID) exhaustion:** fires when `mxid_age(relminmxid)` exceeds 50% of
+  `autovacuum_multixact_freeze_max_age`. MXID has its own 2.1B wraparound limit separate from XID
+  wraparound — common in FK-heavy and row-lock-heavy workloads. D13 does not track `relminmxid`.
+
+Adaptive thresholds are computed from `pg_settings` at query time, not hardcoded, so clusters with
+deliberately high freeze ages get proportionally later warnings rather than constant false positives.
+
 ### collect_snapshots.py — PostgreSQL support
 
 ```bash
@@ -1491,6 +1551,6 @@ and table health (top 20 tables by dead tuple count — enables D12/D13 historic
 
 ---
 
-*477 tests · 12 SQL Server detectors · 11 PostgreSQL detectors · 33 runbooks · dual-engine · provider-agnostic AI · alert quality measured*  
+*532 tests · 13 SQL Server detectors · 12 PostgreSQL detectors · 35 runbooks · dual-engine · provider-agnostic AI · alert quality measured*  
 *Entry point: `python detect_issues.py --help`*  
 *Executive overview: `docs/AI_SQL_Analyzer_README.docx`*

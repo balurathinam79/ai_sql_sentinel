@@ -144,6 +144,8 @@ ISSUE_TYPE_TO_RUNBOOK_TYPE: dict[str, "str | list[str]"] = {
     "io_saturation":            "io_performance",
     # Detector 14: Hot page / last-page insert latch contention — live-only
     "hot_page_latch_contention": "hot_page_latch_contention",
+    # Detector 16: Worker thread starvation — live-only
+    "worker_thread_starvation":  "worker_thread_starvation",
 }
 
 # ── PostgreSQL runbook type mapping ──────────────────────────────────────────
@@ -172,6 +174,7 @@ PG_ISSUE_TYPE_TO_RUNBOOK_TYPE: dict[str, "str | list[str]"] = {
     "io_saturation":            "pg_io_performance",
     "pg_table_bloat":           "pg_table_bloat",
     "pg_vacuum_lag":            "pg_vacuum_lag",
+    "pg_horizon_blocker":       "pg_horizon_blocker",   # D15 — visibility horizon blocker
 }
 
 
@@ -572,6 +575,33 @@ def build_hot_page_latch_description(hot_page_df, waiters_df=None) -> str:
     return _impl(hot_page_df, waiters_df)
 
 
+# ── Detector 16: Worker thread starvation — live-only ─────────────────────────
+def get_worker_thread_starvation_evidence() -> dict:
+    """Proxy: collect THREADPOOL waiter + scheduler saturation evidence."""
+    from AI_SQL_Analyzer.detectors.worker_thread_starvation import (
+        get_worker_thread_starvation_evidence as _impl,
+    )
+    return _impl(_DB_PASSWORD)
+
+
+def detect_worker_thread_starvation_pattern(waiters_df, schedulers_df) -> bool:
+    """Proxy: True when live THREADPOOL waiters AND scheduler work queue > 0."""
+    from AI_SQL_Analyzer.detectors.worker_thread_starvation import (
+        detect_worker_thread_starvation_pattern as _impl,
+    )
+    return _impl(waiters_df, schedulers_df)
+
+
+def build_worker_thread_starvation_description(
+    waiters_df, schedulers_df, sys_info_df=None
+) -> str:
+    """Proxy: build description string for register_issue()."""
+    from AI_SQL_Analyzer.detectors.worker_thread_starvation import (
+        build_worker_thread_starvation_description as _impl,
+    )
+    return _impl(waiters_df, schedulers_df, sys_info_df)
+
+
 # --------------------------------------------
 # Phase 2.5: Knowledge base (Runbooks) retrieval
 # (PostgreSQL + pgvector)
@@ -747,7 +777,11 @@ def analyze_with_ai(
     # use synthetic job names like "DEADLOCK_EVENT". Don't say "SQL Agent job 'DEADLOCK_EVENT'
     # ran 0% slower" — that's misleading. Instead, lead with the resource pressure signal.
     
-    if issue_type in ("deadlock", "memory_pressure", "cpu_pressure", "cdc_log_pressure", "long_running_execution"):
+    if issue_type in (
+        "deadlock", "memory_pressure", "cpu_pressure",
+        "cdc_log_pressure", "long_running_execution",
+        "worker_thread_starvation",
+    ):
         # Resource pressure path: description driven by resource evidence, not job duration.
         # Engine-branched so the vector search query uses the correct vocabulary —
         # a PostgreSQL WAL replication description must not contain SQL Server CDC terms.
@@ -870,6 +904,21 @@ def analyze_with_ai(
                     f"{critical_ct} CRITICAL, {warning_ct} WARNING. "
                     f"Longest running: {max_elapsed:.1f} min elapsed. "
                     f"{blocking_ct} session(s) blocking others.{top_flags}"
+                )
+
+            elif issue_type == "worker_thread_starvation":
+                waiters     = resource_df.attrs.get("threadpool_waiter_count", 0)
+                queue       = resource_df.attrs.get("total_work_queue", 0)
+                saturated   = resource_df.attrs.get("saturated_schedulers", 0)
+                max_workers = resource_df.attrs.get("max_workers_count", 0)
+                issue_description += (
+                    f"SQL Server worker thread starvation detected. "
+                    f"{waiters} live THREADPOOL waiter(s) — tasks queued with no worker assigned. "
+                    f"Scheduler work_queue_count total={queue}. "
+                    f"{saturated} scheduler(s) at >=85% worker saturation. "
+                    f"Instance max_workers_count={max_workers}. "
+                    f"New requests may be queued without available workers — "
+                    f"queries do not start, Agent jobs fail, logins may timeout."
                 )
         # CRITICAL FIX 1: Removed the block that unconditionally overwrote
         # issue_description with a generic blocking/contention summary.
@@ -1536,6 +1585,11 @@ def _run_postgresql_detection(ctx, no_ai: bool = False) -> int:
         detect_vacuum_lag_pattern,
         build_vacuum_lag_description,
     )
+    from AI_SQL_Analyzer.detectors.pg_horizon_blocker import (
+        get_pg_horizon_blocker_evidence,
+        detect_pg_horizon_blocker_pattern,
+        build_pg_horizon_blocker_description,
+    )
     from AI_SQL_Analyzer.detectors.blocking import detect_refresh_contention_pattern
     from AI_SQL_Analyzer.detectors.deadlocks import detect_deadlock_pattern
     from AI_SQL_Analyzer.detectors.resources import (
@@ -1750,6 +1804,34 @@ def _run_postgresql_detection(ctx, no_ai: bool = False) -> int:
             query_data=pd.DataFrame(), block_df=pd.DataFrame(),
             description=build_vacuum_lag_description(vac_df),
             resource_df=vac_df,
+        )
+
+    # D15 — Visibility horizon blocker (stale slots / prepared xacts / MXID exhaustion)
+    # vac_df passed for D13 correlation: escalates to CRITICAL when D13 WRAPAROUND active
+    horizon_evidence = get_pg_horizon_blocker_evidence(ctx)
+    if detect_pg_horizon_blocker_pattern(horizon_evidence, vac_df=vac_df):
+        stale_slots    = horizon_evidence.get("stale_slots",      pd.DataFrame())
+        prepared_xacts = horizon_evidence.get("prepared_xacts",   pd.DataFrame())
+        mxid_tables    = horizon_evidence.get("mxid_risk_tables", pd.DataFrame())
+        combined_df = pd.concat(
+            [df for df in [stale_slots, prepared_xacts, mxid_tables] if len(df) > 0],
+            ignore_index=True,
+        )
+        combined_df.attrs["stale_slot_count"]      = len(stale_slots)
+        combined_df.attrs["prepared_xact_count"]   = len(prepared_xacts)
+        combined_df.attrs["mxid_risk_count"]       = len(mxid_tables)
+        combined_df.attrs["d13_wraparound_active"] = (
+            vac_df is not None and len(vac_df) > 0
+            and "WRAPAROUND" in vac_df.get("signal_type", pd.Series()).values
+        )
+        register_issue(
+            issues=issues, issue_type="pg_horizon_blocker",
+            job_name="HORIZON_BLOCKER", current=0, baseline=0,
+            query_data=pd.DataFrame(), block_df=pd.DataFrame(),
+            description=build_pg_horizon_blocker_description(
+                horizon_evidence, vac_df=vac_df
+            ),
+            resource_df=combined_df,
         )
 
     _run_analysis_loop(issues, server_context_cached, store_results=True, engine="postgresql")
@@ -2369,6 +2451,37 @@ Historical mode requires:
             current=0, baseline=0,
             query_data=pd.DataFrame(), block_df=pd.DataFrame(),
             description=hpl_desc, resource_df=hpl_combined,
+        )
+
+    # ── Detector 16: Worker thread starvation — live-only ─────────────────────
+    wts_evidence   = get_worker_thread_starvation_evidence()
+    wts_waiters    = wts_evidence.get("waiters",    pd.DataFrame())
+    wts_schedulers = wts_evidence.get("schedulers", pd.DataFrame())
+    wts_sys_info   = wts_evidence.get("sys_info",   pd.DataFrame())
+    if detect_worker_thread_starvation_pattern(wts_waiters, wts_schedulers):
+        wts_desc = build_worker_thread_starvation_description(
+            wts_waiters, wts_schedulers, wts_sys_info
+        )
+        wts_combined = pd.concat(
+            [df for df in [wts_waiters, wts_schedulers] if len(df) > 0],
+            ignore_index=True,
+        )
+        wts_combined.attrs["threadpool_waiter_count"] = len(wts_waiters)
+        wts_combined.attrs["total_work_queue"]        = int(
+            wts_schedulers["work_queue_count"].fillna(0).sum()
+        ) if len(wts_schedulers) > 0 else 0
+        wts_combined.attrs["saturated_schedulers"]    = int(
+            (wts_schedulers["sat_pct"].fillna(0) >= 0.85).sum()
+        ) if len(wts_schedulers) > 0 else 0
+        wts_combined.attrs["max_workers_count"]       = int(
+            wts_sys_info.iloc[0].get("max_workers_count", 0)
+        ) if len(wts_sys_info) > 0 else 0
+        register_issue(
+            issues=issues, issue_type="worker_thread_starvation",
+            job_name="WORKER_THREAD_STARVATION",
+            current=0, baseline=0,
+            query_data=pd.DataFrame(), block_df=pd.DataFrame(),
+            description=wts_desc, resource_df=wts_combined,
         )
 
     # ── No issues ─────────────────────────────────────────────────────────────
