@@ -285,51 +285,33 @@ def store_incident(
     event_start: Optional[datetime] = None,
     event_end: Optional[datetime] = None,
     target_id: Optional[int] = None,
+    concurrent_issues: Optional[list] = None,
 ) -> Optional[int]:
     """
     Save AI analysis to public.incidents (PostgreSQL repository).
     Returns the new incident id (int) on success, or None on failure.
 
-    Parameters
-    ──────────
-    incident_type             : detector issue_type string
-    job_name                  : SQL Agent job name or synthetic sentinel
-    current / baseline        : duration values in seconds (floats)
-    ai_analysis               : raw text from the LLM (AI mode) OR the
-                                hardcoded placeholder JSON string (--no-ai mode)
-    connect_to_sql_server_fn  : zero-arg callable → pyodbc connection
-                                Kept for call-site compatibility; not used
-                                post-migration (writes go to PostgreSQL).
-    get_claude_model_fn       : zero-arg callable → model name string
-    event_start / event_end   : optional datetime bounds for the underlying event
-    target_id                 : explicit target_id from TargetContext.
-                                When provided, skips ensure_target_registered().
-                                When None (legacy callers), falls back to
-                                ensure_target_registered() for backward compat.
-
-    Phase 2 change: target_id is now an explicit parameter so that PostgreSQL
-    targets are not silently attributed to the SQL Server target_id cached in
-    the module-level _CACHED_TARGET_ID global.
+    concurrent_issues : list of dicts — issue types co-active at detection time.
+        Phase 3: stored as JSONB for co-occurrence pattern detection.
+        Backward compatible: None treated as empty list by repository.
     """
     # POST-MIGRATION: writes to PostgreSQL repository (not dbo.Incidents).
     # connect_to_sql_server_fn kept in signature for call-site compatibility.
     from AI_SQL_Analyzer.data_sources.repository import (
         store_incident as _repo_store, ensure_target_registered,
     )
-    # Use explicit target_id when provided (Phase 2 multi-engine path).
-    # Fall back to ensure_target_registered() for legacy callers that
-    # do not yet pass target_id (Phase 1 backward compatibility).
     resolved_target_id = target_id if target_id is not None else ensure_target_registered()
     return _repo_store(
-        target_id     = resolved_target_id,
-        incident_type = incident_type,
-        job_name      = job_name,
-        current       = current,
-        baseline      = baseline,
-        ai_analysis   = ai_analysis,
-        get_model_fn  = get_claude_model_fn,
-        event_start   = event_start,
-        event_end     = event_end,
+        target_id         = resolved_target_id,
+        incident_type     = incident_type,
+        job_name          = job_name,
+        current           = current,
+        baseline          = baseline,
+        ai_analysis       = ai_analysis,
+        get_model_fn      = get_claude_model_fn,
+        event_start       = event_start,
+        event_end         = event_end,
+        concurrent_issues = concurrent_issues,
     )
 
 

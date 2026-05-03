@@ -769,7 +769,11 @@ def build_ai_context(
         "- If timing note says 'post-event' or 'unrelated', the blocking is NOT the cause.\n"
         "- If multiple issues are marked concurrent, consider if one caused the others.\n"
         "- If historical pattern shows recurrence, this is NOT a one-time event — emphasize this.\n"
-        "- If time-of-day pattern exists, check for scheduled workload conflicts.\n\n"
+        "- If time-of-day pattern exists, check for scheduled workload conflicts.\n"
+        "- CO-OCCURRENCE PATTERN (if present above): shows which issue types appeared alongside\n"
+        "  past occurrences of this same incident type. A high co-occurrence rate (e.g. 3/4 times)\n"
+        "  is strong historical evidence of a causal relationship — weight it heavily when forming\n"
+        "  your root_cause and recommended_actions.\n\n"
     )
 
     # ── Query-level regression detail (SQL Server only — PG has pg_stat_statements) ──

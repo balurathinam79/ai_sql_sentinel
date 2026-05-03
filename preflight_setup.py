@@ -461,6 +461,27 @@ def check_required_tables(conn: pyodbc.Connection, report: PreflightReport) -> N
             remediation="Check PG_HOST, PG_PORT, PG_DATABASE, PG_USER, PG_PASSWORD in .env",
         ))
 
+    # Check that migration 003 has been applied (concurrent_issues column).
+    try:
+        from AI_SQL_Analyzer.data_sources.repository import validate_incidents_columns
+        validate_incidents_columns()
+        report.add(CheckResult(
+            name="SCHEMA:INCIDENTS_COLUMNS",
+            passed=True,
+            message="✅  incidents.concurrent_issues column present (migration 003 applied).",
+        ))
+    except RuntimeError as e:
+        report.add(CheckResult(
+            name="SCHEMA:INCIDENTS_COLUMNS",
+            passed=False,
+            warning_only=True,   # Warning only — system degrades gracefully without it
+            message=str(e),
+            remediation=(
+                "Run:  psql -U opsinsights_admin -d <neon_db> "
+                "-f database/postgresql/005_concurrent_issues.sql"
+            ),
+        ))
+
 
 def check_incidents_columns(conn: pyodbc.Connection, report: PreflightReport) -> None:
     """

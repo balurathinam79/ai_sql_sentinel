@@ -170,6 +170,33 @@ def validate_repository_schema() -> None:
         conn.close()
 
 
+def validate_incidents_columns() -> None:
+    """
+    Check that public.incidents has the concurrent_issues column added by
+    migration 005_concurrent_issues.sql. Called by preflight --apply and
+    check_required_tables() so operators get an actionable message if they
+    have not yet run the migration.
+    """
+    conn = connect_repository()
+    try:
+        result = pd.read_sql("""
+            SELECT column_name
+            FROM information_schema.columns
+            WHERE table_schema = 'public'
+              AND table_name   = 'incidents'
+              AND column_name  = 'concurrent_issues';
+        """, conn)
+        if len(result) == 0:
+            raise RuntimeError(
+                "public.incidents is missing the concurrent_issues column. "
+                "Run: psql -U opsinsights_admin -d <neon_db> "
+                "-f database/postgresql/005_concurrent_issues.sql"
+            )
+        print("✅  incidents.concurrent_issues column present.")
+    finally:
+        conn.close()
+
+
 # ── Incidents ─────────────────────────────────────────────────────────────────
 
 def store_incident(
@@ -182,11 +209,20 @@ def store_incident(
     get_model_fn: Callable[[], str],
     event_start: Optional[datetime] = None,
     event_end: Optional[datetime] = None,
+    concurrent_issues: Optional[list] = None,
 ) -> Optional[int]:
     """
     Save an AI diagnosis to public.incidents.
     Returns the new incident id on success, None on failure.
     Works in both AI mode (raw LLM JSON) and --no-ai mode (placeholder JSON).
+
+    concurrent_issues : list of dicts describing issue types that were firing
+        at the same time as this incident, e.g.:
+        [{"issue_type": "contention_lock_blocking", "job_name": "ETL_Load"},
+         {"issue_type": "memory_pressure", "job_name": "MEMORY_PRESSURE"}]
+        Stored as JSONB in public.incidents.concurrent_issues.
+        Queried by find_historical_patterns() Query 4 to surface co-occurrence
+        patterns on future incidents of the same type.
     """
     from AI_SQL_Analyzer.persistence.storage import (
         extract_json_object, _validate_ai_response
@@ -197,12 +233,14 @@ def store_incident(
         raw    = json.loads(extract_json_object(ai_analysis))
         result = _validate_ai_response(raw)
 
+        concurrent_json = json.dumps(concurrent_issues or [])
+
         cur.execute("""
             INSERT INTO public.incidents
                 (target_id, incident_type, job_name, current_duration, baseline_duration,
                  root_cause, confidence_score, evidence, recommended_actions, ai_model,
-                 event_start, event_end)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                 event_start, event_end, concurrent_issues)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
             RETURNING id;
         """, (
             target_id, incident_type, job_name,
@@ -215,6 +253,7 @@ def store_incident(
             get_model_fn(),
             event_start,
             event_end,
+            concurrent_json,
         ))
         row    = cur.fetchone()
         new_id = int(row[0]) if row else None
@@ -677,10 +716,16 @@ def find_historical_patterns(
     issue_type: str,
     job_name: str,
     event_start: Optional[datetime],
-) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """
-    Return (same_job_df, same_type_df, time_of_day_df) for correlation.py.
-    Replaces the three T-SQL dbo.Incidents queries with PostgreSQL equivalents.
+    Return (same_job_df, same_type_df, time_of_day_df, cooccurrence_df).
+
+    Query 4 (new) — co-occurrence pattern:
+        For past incidents of the same issue_type on this target, aggregate
+        which concurrent issue types appeared alongside them most often.
+        Returns one row per co-occurring issue_type with a count, so
+        correlation.py can surface:
+        "3 of the last 4 deadlocks also had contention_lock_blocking active."
     """
     conn = connect_repository()
     tb   = event_start if event_start else datetime.now(timezone.utc)
@@ -727,9 +772,47 @@ def find_historical_patterns(
             LIMIT 5;
         """, conn, params=[target_id, job_name, hour, tb])
 
-        return q1, q2, q3
+        # Query 4: co-occurrence pattern — which issue types most frequently
+        # appeared alongside past incidents of this same issue_type.
+        # Unnests the concurrent_issues JSONB array and counts by issue_type.
+        # total_incidents: how many past incidents of this type were examined.
+        # co_count: how many of those had this co-occurring issue type.
+        q4 = pd.read_sql("""
+            WITH base AS (
+                SELECT id, concurrent_issues
+                FROM public.incidents
+                WHERE target_id    = %s
+                  AND incident_type = %s
+                  AND created_at   >= %s - INTERVAL '30 days'
+                  AND created_at   <  %s
+                  AND concurrent_issues IS NOT NULL
+                  AND concurrent_issues != '[]'::jsonb
+            ),
+            total AS (
+                SELECT COUNT(*) AS total_incidents FROM base
+            ),
+            unnested AS (
+                SELECT
+                    elem->>'issue_type' AS co_issue_type,
+                    elem->>'job_name'   AS co_job_name
+                FROM base,
+                LATERAL jsonb_array_elements(concurrent_issues) AS elem
+            )
+            SELECT
+                co_issue_type,
+                COUNT(*)                        AS co_count,
+                (SELECT total_incidents FROM total) AS total_incidents
+            FROM unnested
+            WHERE co_issue_type IS NOT NULL
+              AND co_issue_type != %s
+            GROUP BY co_issue_type
+            ORDER BY co_count DESC
+            LIMIT 5;
+        """, conn, params=[target_id, issue_type, tb, tb, issue_type])
+
+        return q1, q2, q3, q4
     except Exception:
-        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
     finally:
         conn.close()
 

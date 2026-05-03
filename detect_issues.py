@@ -1019,6 +1019,7 @@ def store_incident(
     ai_analysis: str,
     event_start: datetime = None,
     event_end: datetime = None,
+    concurrent_issues: list = None,
 ) -> int | None:
     """Proxy → AI_SQL_Analyzer.persistence.storage.
     Public signature is IDENTICAL to before — all call sites unchanged.
@@ -1026,6 +1027,7 @@ def store_incident(
     so storage.py never needs to import detect_issues.py.
     Phase 2: passes _CURRENT_TARGET_ID so PostgreSQL incidents are stored
     under the correct target_id instead of the SQL Server cached value.
+    Phase 3: passes concurrent_issues for co-occurrence pattern detection.
     """
     from AI_SQL_Analyzer.persistence.storage import store_incident as _impl
     return _impl(
@@ -1039,6 +1041,7 @@ def store_incident(
         event_start=event_start,
         event_end=event_end,
         target_id=_CURRENT_TARGET_ID,  # Phase 2: explicit target_id
+        concurrent_issues=concurrent_issues,  # Phase 3: co-occurrence storage
     )
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1177,6 +1180,18 @@ def _run_analysis_loop(
         correlation_context = build_correlation_context(i, my_group, issues)
         blocking_timing_note = issue.get("blocking_timing_note", "")
 
+        # Build the concurrent issues payload from the correlation group.
+        # This records which other issue types were firing at the same time
+        # so future occurrences can detect co-occurrence patterns.
+        concurrent_issues_payload = [
+            {
+                "issue_type": issues[j]["issue_type"],
+                "job_name":   issues[j]["job_name"],
+            }
+            for j in my_group
+            if j != i
+        ]
+
         if NO_AI_MODE:
             print("ℹ️  AI analysis skipped (--no-ai mode).")
             print("   Runbook guidance above is still available for manual review.\n")
@@ -1193,13 +1208,13 @@ def _run_analysis_loop(
                     issue["current"], issue["baseline"], analysis_text,
                     event_start=issue.get("event_start"),
                     event_end=issue.get("event_end"),
+                    concurrent_issues=concurrent_issues_payload,
                 )
                 _record_alert_quality(
                     issue_type=issue["issue_type"], job_name=issue["job_name"],
                     action="fired", suppression_reason=None, incident_id=incident_id,
                     confidence_score=0.0, severity_score=_get_severity_score(issue),
                 )
-        else:
             _init_ai_client()
             print("🤖  Asking AI to analyze...\n")
             analysis_text = analyze_with_ai(
@@ -1223,6 +1238,7 @@ def _run_analysis_loop(
                     issue["current"], issue["baseline"], analysis_text,
                     event_start=issue.get("event_start"),
                     event_end=issue.get("event_end"),
+                    concurrent_issues=concurrent_issues_payload,
                 )
                 _conf_for_aq = None
                 try:

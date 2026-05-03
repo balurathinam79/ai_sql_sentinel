@@ -127,10 +127,11 @@ def find_historical_patterns(
     """
     Search incidents table for similar past incidents to detect patterns.
 
-    Returns formatted string for AI prompt with 3 sections:
+    Returns formatted string for AI prompt with 4 sections:
     1. Same job + same issue type (job-specific pattern)
     2. Same issue type, any job (server-level pattern)
     3. Same job, same time-of-day, any issue (scheduled conflict pattern)
+    4. Co-occurrence pattern from past incidents (NEW — requires migration 003)
 
     Parameters
     ──────────
@@ -148,12 +149,20 @@ def find_historical_patterns(
     time_boundary = event_start if event_start else datetime.now()
 
     try:
-        same_job_df, same_type_df, time_of_day_df = _repo_patterns(
+        result_tuple = _repo_patterns(
             target_id   = resolved_id,
             issue_type  = issue_type,
             job_name    = job_name,
             event_start = time_boundary,
         )
+        # Unpack 4-tuple — backward safe: if repository returns 3-tuple
+        # (pre-migration), pad with empty DataFrame so callers still work.
+        if len(result_tuple) == 4:
+            same_job_df, same_type_df, time_of_day_df, cooccurrence_df = result_tuple
+        else:
+            same_job_df, same_type_df, time_of_day_df = result_tuple
+            cooccurrence_df = pd.DataFrame()
+
         hour_window = event_start.hour if event_start else datetime.now().hour
 
         output = []
@@ -201,6 +210,35 @@ def find_historical_patterns(
                     f"{row['incident_type']}"
                 )
             output.append("  → Possible scheduled workload conflict at this time.")
+
+        # Section 4 — co-occurrence pattern from stored concurrent_issues JSONB.
+        # Only present when migration 003_concurrent_issues.sql has been applied
+        # and at least one past incident of this type had concurrent_issues stored.
+        if cooccurrence_df is not None and len(cooccurrence_df) > 0:
+            total = int(cooccurrence_df.iloc[0].get("total_incidents", 0))
+            if total > 0:
+                output.append(
+                    f"\nCO-OCCURRENCE PATTERN FROM PRIOR INCIDENTS "
+                    f"(last 30 days, {total} incident(s) of '{issue_type}' examined):"
+                )
+                for _, row in cooccurrence_df.iterrows():
+                    co_type  = row.get("co_issue_type", "unknown")
+                    co_count = int(row.get("co_count", 0))
+                    pct      = round(100.0 * co_count / total) if total > 0 else 0
+                    output.append(
+                        f"  - {co_type}: appeared {co_count}/{total} times "
+                        f"({pct}%) alongside '{issue_type}'"
+                    )
+                # Highlight the strongest signal explicitly for the AI
+                top = cooccurrence_df.iloc[0]
+                top_type  = top.get("co_issue_type", "")
+                top_count = int(top.get("co_count", 0))
+                if top_count >= 2 and top_count >= int(total * 0.5):
+                    output.append(
+                        f"  → STRONG SIGNAL: '{top_type}' was co-active "
+                        f"{top_count}/{total} times. "
+                        f"Likely causal — investigate '{top_type}' first."
+                    )
 
         return "\n".join(output) if output else "No historical patterns found."
 
