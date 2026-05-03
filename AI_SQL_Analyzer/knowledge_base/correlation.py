@@ -131,7 +131,7 @@ def find_historical_patterns(
     1. Same job + same issue type (job-specific pattern)
     2. Same issue type, any job (server-level pattern)
     3. Same job, same time-of-day, any issue (scheduled conflict pattern)
-    4. Co-occurrence pattern from past incidents (NEW — requires migration 003)
+    4. Co-occurrence pattern from past incidents (NEW — requires migration 005)
 
     Parameters
     ──────────
@@ -212,7 +212,7 @@ def find_historical_patterns(
             output.append("  → Possible scheduled workload conflict at this time.")
 
         # Section 4 — co-occurrence pattern from stored concurrent_issues JSONB.
-        # Only present when migration 003_concurrent_issues.sql has been applied
+        # Only present when migration 005_concurrent_issues.sql has been applied
         # and at least one past incident of this type had concurrent_issues stored.
         if cooccurrence_df is not None and len(cooccurrence_df) > 0:
             total = int(cooccurrence_df.iloc[0].get("total_incidents", 0))

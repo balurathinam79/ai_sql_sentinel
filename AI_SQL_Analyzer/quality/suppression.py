@@ -71,6 +71,7 @@ _CRITICAL_TYPES = frozenset({
     "io_saturation",
     "hot_page_latch_contention",
     "worker_thread_starvation",   # D16 — worker pool exhaustion blocks all new work
+    "pg_horizon_blocker",         # D15 — visibility horizon blocker (PG wraparound risk)
 })
 
 # ─────────────────────────────────────────────────────────────────────────────
