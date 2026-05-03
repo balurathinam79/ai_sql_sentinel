@@ -134,6 +134,7 @@ REQUIRED_RUNBOOK_TYPES: set[str] = {
     "long_running_execution",   # D8 — shared across both engines
     "tempdb_pressure",          # D10 SQL Server
     "hot_page_latch_contention", # D14 SQL Server
+    "worker_thread_starvation", # D16 SQL Server — THREADPOOL exhaustion
     # ── PostgreSQL runbook types (Phase 2) ───────────────────────────────
     "wal_replication",          # D7 PostgreSQL — WAL replication lag
     "pg_memory_pressure",       # D5 PostgreSQL — bgwriter signals
@@ -143,6 +144,7 @@ REQUIRED_RUNBOOK_TYPES: set[str] = {
     "pg_io_performance",        # D11 PostgreSQL — cache miss ratio
     "pg_table_bloat",           # D12 PostgreSQL — MVCC dead tuple bloat
     "pg_vacuum_lag",            # D13 PostgreSQL — vacuum lag + XID wraparound
+    "pg_horizon_blocker",       # D15 PostgreSQL — stale slots / prepared xacts / MXID
 }
 
 # Minimum acceptable runbook row count — zero rows = retrieval always returns []
@@ -461,14 +463,14 @@ def check_required_tables(conn: pyodbc.Connection, report: PreflightReport) -> N
             remediation="Check PG_HOST, PG_PORT, PG_DATABASE, PG_USER, PG_PASSWORD in .env",
         ))
 
-    # Check that migration 003 has been applied (concurrent_issues column).
+    # Check that migrations 005 and 006 have been applied (concurrent_issues and ai_analysis_raw).
     try:
         from AI_SQL_Analyzer.data_sources.repository import validate_incidents_columns
         validate_incidents_columns()
         report.add(CheckResult(
             name="SCHEMA:INCIDENTS_COLUMNS",
             passed=True,
-            message="✅  incidents.concurrent_issues column present (migration 003 applied).",
+            message="✅  incidents.concurrent_issues and ai_analysis_raw columns present (migrations 005 and 006 applied).",
         ))
     except RuntimeError as e:
         report.add(CheckResult(
@@ -477,8 +479,11 @@ def check_required_tables(conn: pyodbc.Connection, report: PreflightReport) -> N
             warning_only=True,   # Warning only — system degrades gracefully without it
             message=str(e),
             remediation=(
-                "Run:  psql -U opsinsights_admin -d <neon_db> "
-                "-f database/postgresql/005_concurrent_issues.sql"
+                "Run the missing migration(s):\n"
+                "  005: psql -U opsinsights_admin -d <neon_db> "
+                "-f database/postgresql/005_concurrent_issues.sql\n"
+                "  006: psql -U opsinsights_admin -d <neon_db> "
+                "-f database/postgresql/006_ai_analysis_raw.sql"
             ),
         ))
 

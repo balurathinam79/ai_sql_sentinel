@@ -172,10 +172,11 @@ def validate_repository_schema() -> None:
 
 def validate_incidents_columns() -> None:
     """
-    Check that public.incidents has the concurrent_issues column added by
-    migration 005_concurrent_issues.sql. Called by preflight --apply and
-    check_required_tables() so operators get an actionable message if they
-    have not yet run the migration.
+    Check that public.incidents has the columns added by migrations 005 and 006.
+    Called by preflight so operators get actionable messages if migrations
+    have not yet been applied.
+      005_concurrent_issues.sql  → concurrent_issues JSONB
+      006_ai_analysis_raw.sql    → ai_analysis_raw TEXT
     """
     conn = connect_repository()
     try:
@@ -184,15 +185,23 @@ def validate_incidents_columns() -> None:
             FROM information_schema.columns
             WHERE table_schema = 'public'
               AND table_name   = 'incidents'
-              AND column_name  = 'concurrent_issues';
+              AND column_name  IN ('concurrent_issues', 'ai_analysis_raw');
         """, conn)
-        if len(result) == 0:
+        found = set(result["column_name"].tolist())
+
+        if "concurrent_issues" not in found:
             raise RuntimeError(
                 "public.incidents is missing the concurrent_issues column. "
                 "Run: psql -U opsinsights_admin -d <neon_db> "
                 "-f database/postgresql/005_concurrent_issues.sql"
             )
-        print("✅  incidents.concurrent_issues column present.")
+        if "ai_analysis_raw" not in found:
+            raise RuntimeError(
+                "public.incidents is missing the ai_analysis_raw column. "
+                "Run: psql -U opsinsights_admin -d <neon_db> "
+                "-f database/postgresql/006_ai_analysis_raw.sql"
+            )
+        print("✅  incidents.concurrent_issues and ai_analysis_raw columns present.")
     finally:
         conn.close()
 
@@ -223,6 +232,16 @@ def store_incident(
         Stored as JSONB in public.incidents.concurrent_issues.
         Queried by find_historical_patterns() Query 4 to surface co-occurrence
         patterns on future incidents of the same type.
+
+    ai_analysis_raw : the complete model response text stored verbatim alongside
+        the parsed structured fields (root_cause, confidence_score, evidence,
+        recommended_actions). Allows DBAs to review the full AI reasoning across
+        repeated incidents and use high-confidence accumulations as source material
+        for runbook authoring — manually, not automatically.
+        Safe to store: sanitization happens in build_ai_context() BEFORE the LLM
+        call so this text reflects already-sanitized evidence only.
+        Added by migration 006_ai_analysis_raw.sql. Column is TEXT (nullable) —
+        if the column does not exist yet the INSERT will fail gracefully and log.
     """
     from AI_SQL_Analyzer.persistence.storage import (
         extract_json_object, _validate_ai_response
@@ -239,8 +258,8 @@ def store_incident(
             INSERT INTO public.incidents
                 (target_id, incident_type, job_name, current_duration, baseline_duration,
                  root_cause, confidence_score, evidence, recommended_actions, ai_model,
-                 event_start, event_end, concurrent_issues)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                 event_start, event_end, concurrent_issues, ai_analysis_raw)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
             RETURNING id;
         """, (
             target_id, incident_type, job_name,
@@ -254,6 +273,7 @@ def store_incident(
             event_start,
             event_end,
             concurrent_json,
+            ai_analysis,        # raw model response — safe (post-sanitization output)
         ))
         row    = cur.fetchone()
         new_id = int(row[0]) if row else None

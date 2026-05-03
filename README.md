@@ -574,6 +574,8 @@ STORAGE PHASE
   ├─ store_incident() → INSERT INTO public.incidents (Neon PostgreSQL)
   │   concurrent_issues JSONB column written with co-firing issue types from
   │   this run's correlation group — feeds Query 4 on future occurrences
+  │   ai_analysis_raw TEXT column written with complete model response text —
+  │   preserved verbatim for DBA review and future runbook improvement
   └─ _record_alert_quality() → INSERT INTO public.alert_quality (Neon PostgreSQL)
 ```
 
@@ -1258,6 +1260,7 @@ psql -U opsinsights_admin -d opsinsights_kb -f database/postgresql/002_fix_monit
 psql -U opsinsights_admin -d opsinsights_kb -f database/postgresql/003_add_postgresql_snapshot_columns.sql
 psql -U opsinsights_admin -d opsinsights_kb -f database/postgresql/004_create_snapshot_replication_lag.sql
 psql -U opsinsights_admin -d opsinsights_kb -f database/postgresql/005_concurrent_issues.sql
+psql -U opsinsights_admin -d opsinsights_kb -f database/postgresql/006_ai_analysis_raw.sql
 
 # Step 3 — load 37 runbooks
 python setup_knowledge_base.py
@@ -1269,8 +1272,12 @@ python preflight_setup.py --apply
 ### Verify
 
 ```bash
-python detect_issues.py --no-ai
-# Expected: ✅ Schema check passed: public.incidents (Neon PG) has all required columns.
+python preflight_setup.py --check-only
+# Expected green lines include:
+#   ✅  PostgreSQL repository schema check passed: all required tables present.
+#   ✅  incidents.concurrent_issues and ai_analysis_raw columns present (migrations 005 and 006 applied).
+#   ✅  public.runbooks has 37 runbook(s)
+#   ✅  All 23 runbook issue_types are present
 ```
 
 ### public.incidents (Neon PostgreSQL) — required columns
@@ -1293,6 +1300,7 @@ python detect_issues.py --no-ai
 | `event_start` | DATETIME2(7) NULL | When the underlying event started |
 | `event_end` | DATETIME2(7) NULL | When the underlying event ended |
 | `concurrent_issues` | JSONB NOT NULL DEFAULT '[]' | Issue types co-active at detection time — JSON array of `{issue_type, job_name}` objects. Written by `store_incident()` from the correlation group. Queried by `find_historical_patterns()` Query 4 to surface co-occurrence causal patterns across past incidents. Added by migration `005_concurrent_issues.sql`. |
+| `ai_analysis_raw` | TEXT NULL | Complete model response text stored verbatim alongside the structured parsed fields. Allows DBAs to review full AI reasoning across repeated incidents and use high-confidence accumulations as source material for runbook authoring — manually, not automatically. Safe: sanitization happens in `build_ai_context()` before the LLM call so this text reflects already-sanitized evidence only. Added by migration `006_ai_analysis_raw.sql`. |
 
 ---
 
@@ -1433,6 +1441,9 @@ See `docs/TESTING.md` for the full per-file breakdown, keyword filter usage, and
 | `SQL Server connection failed (OperationalError)` | Wrong server/port/driver | Check `DB_SERVER=hostname,1433`; verify ODBC Driver 17 installed |
 | `public.incidents table not found` | Neon PG migrations not run | `python preflight_setup.py --apply` — runs PostgreSQL migrations, not SQL Server |
 | `public.incidents missing columns` | PostgreSQL migration not applied | `python preflight_setup.py --apply` — applies pending Neon migrations safely |
+| Preflight warns `Runbook issue_type(s) in table not mapped` for `pg_horizon_blocker` or `worker_thread_starvation` | `REQUIRED_RUNBOOK_TYPES` in `preflight_setup.py` was missing these entries | Deploy the updated `preflight_setup.py`; both types are now in `REQUIRED_RUNBOOK_TYPES` and correctly mapped in both `ISSUE_TYPE_TO_RUNBOOK_TYPE` and `PG_ISSUE_TYPE_TO_RUNBOOK_TYPE` in `detect_issues.py` |
+| `public.incidents is missing the ai_analysis_raw column` | Migration 006 not yet applied | `psql -U opsinsights_admin -d <neon_db> -f database/postgresql/006_ai_analysis_raw.sql` |
+| `public.incidents is missing the concurrent_issues column` | Migration 005 not yet applied | `psql -U opsinsights_admin -d <neon_db> -f database/postgresql/005_concurrent_issues.sql` |
 | Historical mode returns no issues for a known problem date | `DB_UTC_OFFSET_HOURS` wrong | Set correct UTC offset for server timezone in `.env` |
 | CDC collector skips silently | Normal — CDC off | No action; collected only when `is_cdc_enabled = 1` on any database |
 | Detector 8 always empty in `--date` mode | By design — session state ephemeral | Use live mode for D8 |
@@ -1466,7 +1477,7 @@ See `docs/TESTING.md` for the full per-file breakdown, keyword filter usage, and
 | `AI_SQL_Analyzer.detectors.io_saturation` | `get_io_saturation_evidence(db_password)` → dict with keys file_stats/page_latches; `detect_io_saturation_pattern(file_stats_df, pageiolatch_df)` — D11 Signals A/B; `build_io_saturation_description(...)` — uses `worst.get('database_name') or worst.get('db_name', '?')` for dual-engine compatibility. Constants: `READ_STALL_MS_THRESHOLD=20`, `WRITE_STALL_MS_THRESHOLD=20`, `PAGEIOLATCH_WAITER_THRESHOLD=5`, `MIN_IO_COUNT=100` |
 | `AI_SQL_Analyzer.detectors.hot_page_latch` | `get_hot_page_latch_evidence(db_password)` → dict with keys hot_pages/waiters; `detect_hot_page_latch_pattern(hot_page_df)` — D14; `build_hot_page_latch_description(hot_page_df, waiters_df)`. Constants: `HOT_PAGE_WAITER_THRESHOLD=3`, `HOT_PAGE_WAIT_MS_MIN=100`. Note: `sys.indexes` is current-DB scoped — `index_name` NULL for pages in other databases; `OBJECT_NAME(object_id, database_id)` two-arg form resolves `object_name` cross-database correctly. |
 | `AI_SQL_Analyzer.detectors.worker_thread_starvation` | `get_worker_thread_starvation_evidence(db_password)` → dict with keys waiters/schedulers/sys_info; `detect_worker_thread_starvation_pattern(waiters_df, schedulers_df)` — D16, requires BOTH THREADPOOL waiters AND work_queue_count > 0; `build_worker_thread_starvation_description(waiters_df, schedulers_df, sys_info_df)`. Constants: `THREADPOOL_WAITER_THRESHOLD=1`, `SAT_WARN_PCT=0.85`, `SAT_CRIT_PCT=0.95`, `SAT_SCHEDULER_MIN_PCT=0.25`. Scheduler filter: `status = 'VISIBLE ONLINE' AND scheduler_id < 255`. |
-| `AI_SQL_Analyzer.persistence.storage` | **Group A.** `extract_json_object(text)` — pure JSON parser; `_validate_ai_response(result)` — schema enforcement, confidence normalisation; `_get_severity_score(issue)` — D8 severity extractor; `store_incident(...)` — INSERT public.incidents (Neon PG); `_record_alert_quality(...)` — INSERT public.alert_quality (Neon PG); `validate_schema(...)` — validates Neon PG schema |
+| `AI_SQL_Analyzer.persistence.storage` | **Group A.** `extract_json_object(text)` — pure JSON parser; `_validate_ai_response(result)` — schema enforcement, confidence normalisation; `_get_severity_score(issue)` — D8 severity extractor; `store_incident(...)` — INSERT public.incidents (Neon PG), passes `concurrent_issues` JSONB and `ai_analysis_raw` TEXT through to `repository.store_incident()`; `_record_alert_quality(...)` — INSERT public.alert_quality (Neon PG); `validate_schema(...)` — validates Neon PG schema |
 | `AI_SQL_Analyzer.knowledge_base.incident_memory` | **Group B.** `fetch_recent_incidents_for_job(job_name, ...)` — DB read, cross-incident memory; `summarize_job_memory(job_name, df, lookback_days)` — pure, formats history for prompt; `summarize_this_run(issues)` — pure, formats run context |
 | `AI_SQL_Analyzer.quality.suppression` | `should_suppress(issue, recent_incidents)` → (bool, reason_str) — 4 rules, pure function, no DB calls. `_CRITICAL_TYPES` exempts deadlock/memory/cpu/tempdb/io/hot_page_latch/worker_thread_starvation from maintenance window suppression. |
 | `AI_SQL_Analyzer.quality.metrics` | `compute_quality_report(conn, lookback_days)` → dict; `print_quality_report(conn, lookback_days)` |
@@ -1483,7 +1494,7 @@ See `docs/TESTING.md` for the full per-file breakdown, keyword filter usage, and
 | `AI_SQL_Analyzer.detectors.pg_maintenance` | `get_pg_table_bloat_evidence()`, `detect_table_bloat_pattern()`, `build_table_bloat_description()` — D12; `get_pg_vacuum_lag_evidence()`, `detect_vacuum_lag_pattern()`, `build_vacuum_lag_description()` — D13 |
 | `AI_SQL_Analyzer.detectors.pg_horizon_blocker` | `get_pg_horizon_blocker_evidence(ctx)` → dict with keys stale_slots/prepared_xacts/mxid_risk_tables/settings; `detect_pg_horizon_blocker_pattern(evidence, vac_df=None)` — D15 Signals A/B/C; `build_pg_horizon_blocker_description(evidence, vac_df=None)` — D13 correlation escalation. Adaptive thresholds from `autovacuum_freeze_max_age` + `autovacuum_multixact_freeze_max_age`. Signal A suppresses active slots with `catalog_xmin IS NULL` and small WAL retention. |
 | `AI_SQL_Analyzer.data_sources.postgresql_live` | `get_pg_blocking_evidence()`, `get_pg_lock_chain_evidence()`, `get_pg_memory_evidence()`, `get_pg_cpu_evidence()` (+ cpu_from_statements P5), `get_pg_wal_replication_evidence()`, `get_pg_long_running_evidence()`, `get_pg_query_intelligence_evidence()` (Signals A–E; Signal F is SQL Server only — Query Store plan XML not available in PostgreSQL), `get_pg_temp_usage_evidence()`, `get_pg_io_saturation_evidence()`, `get_pg_cross_database_pressure()` |
-| `AI_SQL_Analyzer.data_sources.repository` | `ensure_target_registered_from_ctx()`, `insert_snapshot_blocking()`, `insert_snapshot_memory()`, `insert_snapshot_cpu()`, `insert_snapshot_replication_lag()` |
+| `AI_SQL_Analyzer.data_sources.repository` | `ensure_target_registered_from_ctx()`, `insert_snapshot_blocking()`, `insert_snapshot_memory()`, `insert_snapshot_cpu()`, `insert_snapshot_replication_lag()`; `store_incident(target_id, ..., concurrent_issues, ...)` — INSERT public.incidents including `concurrent_issues` JSONB and `ai_analysis_raw` TEXT (migrations 005/006); `find_historical_patterns(target_id, issue_type, job_name, event_start)` — 4-tuple return: recurring/server-wide/time-of-day/co-occurrence; `validate_incidents_columns()` — checks both `concurrent_issues` and `ai_analysis_raw` are present |
 | `tests/fixtures/demo_incidents.py` | `get_demo_issues()` → list[dict]; `DEMO_INCIDENTS` — 7 synthetic incidents for `--demo` and integration tests |
 
 ---
