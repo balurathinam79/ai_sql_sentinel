@@ -48,7 +48,7 @@ The difference from every other SQL Server monitoring tool: they tell you *somet
 
 At a high level, the system runs on a schedule (SQL Agent job or cron), reads DMVs in a read-only manner (`VIEW SERVER STATE` — no schema changes, no agents, no writes on the monitored server), and runs a set of detectors for blocking, deadlocks, job slowdowns vs baseline, memory and CPU pressure, CDC log scan sessions, tempdb pressure, I/O saturation, hot page latch contention, worker thread starvation / THREADPOOL exhaustion, and query-level signals including missing indexes, plan instability, unused high-cost indexes (write amplification), stale statistics, implicit type conversions, and sampled statistics quality anomalies.
 
-The collected evidence is sanitised (login names hashed, host names redacted) and sent to the AI model alongside the closest matching runbooks retrieved via pgvector cosine similarity from a knowledge base of expert-written troubleshooting guides. When multiple detectors fire concurrently, compound runbooks are promoted deterministically — ensuring the AI receives "why these signals together mean X" guidance, not just individual-signal advice. Each issue produces a structured JSON response with root cause, confidence score, evidence list, and executable SQL steps. Everything is stored in PostgreSQL for incident tracking and trend analysis.
+The collected evidence is sanitised (login names hashed, host names redacted) and sent to the AI model alongside the closest matching runbooks retrieved via pgvector cosine similarity from a knowledge base of expert-written troubleshooting guides. When multiple detectors fire concurrently, compound runbooks are promoted deterministically — ensuring the AI receives "why these signals together mean X" guidance, not just individual-signal advice. Each incident also records which other issue types were firing concurrently in a `concurrent_issues` JSONB column; on future recurrences the system queries this history and surfaces co-occurrence patterns such as "3 of the last 4 deadlocks also had blocking active — likely causal." Each issue produces a structured JSON response with root cause, confidence score, evidence list, and executable SQL steps. Everything is stored in PostgreSQL for incident tracking and trend analysis.
 
 Primary support is SQL Server 2016+ on-premises and Managed Instance. PostgreSQL 10+ is fully supported across 12 detectors including table bloat, XID wraparound risk, and visibility horizon blockers (stale replication slots, prepared transactions, MultiXact exhaustion). Azure SQL Database is validated separately — some DMVs and permissions differ from on-premises.
 
@@ -255,8 +255,9 @@ AI_SQL_Analyzer/                    ← project root
     ├── knowledge_base/
     │   ├── embeddings.py           ← Lazy SentenceTransformer loader (all-MiniLM-L6-v2)
     │   ├── retrieval.py            ← retrieve_relevant_runbooks() — pgvector cosine search
-    │   ├── correlation.py          ← correlate_issues_by_time(), find_historical_patterns(),
-    │   │                              get_blocking_for_window()
+    │   ├── correlation.py          ← correlate_issues_by_time(), find_historical_patterns() (4-query:
+    │   │                              recurring/server-wide/time-of-day/co-occurrence pattern),
+    │   │                              build_correlation_context(), get_blocking_for_window()
     │   └── incident_memory.py      ← fetch_recent_incidents_for_job(), summarize_job_memory(),
     │                                  summarize_this_run()  [Group B refactor]
     ├── persistence/
@@ -547,9 +548,17 @@ ANALYSIS PHASE (per unsuppressed issue)
       ├─ find_historical_patterns(issue_type, job_name, event_start)
       │   ├─ Query 1: same job + same issue type in last 30 days → recurring flag
       │   ├─ Query 2: same issue type, all jobs in last 30 days → server-wide flag
-      │   └─ Query 3: same job at same hour-of-day → scheduled conflict flag
+      │   ├─ Query 3: same job at same hour-of-day → scheduled conflict flag
+      │   └─ Query 4: unnest concurrent_issues JSONB from past incidents → co-occurrence
+      │               frequencies (e.g. "blocking appeared 3/4 times alongside deadlock")
+      │               Requires migration 005_concurrent_issues.sql. Degrades gracefully
+      │               (empty result) if column does not exist yet.
       │
       ├─ build_correlation_context() — lists concurrent issues in same time group
+      │
+      ├─ concurrent_issues_payload — built from correlation group (my_group):
+      │   [{issue_type, job_name}, ...] for all co-firing issues except self.
+      │   Passed to store_incident() so future Query 4 runs have data to analyse.
       │
       └─ analyze_with_ai() [or --no-ai placeholder]
           ├─ Sanitize: hash logins/hosts, truncate SQL text, strip server identifiers
@@ -563,6 +572,8 @@ ANALYSIS PHASE (per unsuppressed issue)
 
 STORAGE PHASE
   ├─ store_incident() → INSERT INTO public.incidents (Neon PostgreSQL)
+  │   concurrent_issues JSONB column written with co-firing issue types from
+  │   this run's correlation group — feeds Query 4 on future occurrences
   └─ _record_alert_quality() → INSERT INTO public.alert_quality (Neon PostgreSQL)
 ```
 
@@ -861,6 +872,15 @@ API_CALL OK | provider=anthropic | model=claude-sonnet-4-20250514
    - Blocking timing verdict: concurrent vs post-event
    - Concurrent issues: other detectors in same time window
    - Historical patterns: recurrence data from public.incidents (Neon PG)
+       Query 1 — recurring: same job + same issue type in last 30 days
+       Query 2 — server-wide: same issue type across all jobs
+       Query 3 — time-of-day: same job at same hour
+       Query 4 — co-occurrence: which issue types appeared alongside past
+                  incidents of this same type (requires migration 005).
+                  Format: "blocking appeared 3/4 times (75%) alongside deadlock"
+                  STRONG SIGNAL callout when co_count ≥ 2 AND ≥ 50% of past incidents.
+   - CRITICAL TEMPORAL RULE instructs AI to weight high co-occurrence rates
+     heavily when forming root_cause and recommended_actions.
 
 5. QUERY REGRESSION DETAIL  (when QueryMetrics populated)
    query_id, before/after duration, plan_id before/after, plan variant count
@@ -1237,8 +1257,9 @@ psql -U opsinsights_admin -d opsinsights_kb -f database/postgresql/001_repositor
 psql -U opsinsights_admin -d opsinsights_kb -f database/postgresql/002_fix_monitored_targets_unique_key.sql
 psql -U opsinsights_admin -d opsinsights_kb -f database/postgresql/003_add_postgresql_snapshot_columns.sql
 psql -U opsinsights_admin -d opsinsights_kb -f database/postgresql/004_create_snapshot_replication_lag.sql
+psql -U opsinsights_admin -d opsinsights_kb -f database/postgresql/005_concurrent_issues.sql
 
-# Step 3 — load 33 runbooks
+# Step 3 — load 37 runbooks
 python setup_knowledge_base.py
 
 # Or let preflight handle steps 2-3 automatically:
@@ -1271,6 +1292,7 @@ python detect_issues.py --no-ai
 | `ai_model` | VARCHAR(100) NULL | Model identifier |
 | `event_start` | DATETIME2(7) NULL | When the underlying event started |
 | `event_end` | DATETIME2(7) NULL | When the underlying event ended |
+| `concurrent_issues` | JSONB NOT NULL DEFAULT '[]' | Issue types co-active at detection time — JSON array of `{issue_type, job_name}` objects. Written by `store_incident()` from the correlation group. Queried by `find_historical_patterns()` Query 4 to surface co-occurrence causal patterns across past incidents. Added by migration `005_concurrent_issues.sql`. |
 
 ---
 
@@ -1455,7 +1477,7 @@ See `docs/TESTING.md` for the full per-file breakdown, keyword filter usage, and
 | `AI_SQL_Analyzer.ai.sanitization` | `sanitize_block_df(df)`, `sanitize_resource_df(df, issue_type)`, `sanitize_server_context(df)` |
 | `AI_SQL_Analyzer.knowledge_base.embeddings` | `get_embedding_model()` — lazy-loads all-MiniLM-L6-v2 (384 dims, ~90MB on first run) |
 | `AI_SQL_Analyzer.knowledge_base.retrieval` | `retrieve_relevant_runbooks(issue_description, issue_type, top_k, min_similarity, min_similarity_overrides, ...)` — pgvector cosine search; `min_similarity_overrides` dict raises the similarity floor per issue_type when alert_quality feedback identifies high false-positive detectors |
-| `AI_SQL_Analyzer.knowledge_base.correlation` | `correlate_issues_by_time(issues, tolerance_minutes)` — union-find by time overlap; `find_historical_patterns(issue_type, job_name, event_start, ...)` — 3-query pattern search; `build_correlation_context(issue_idx, group, all_issues)` — concurrent issue summary; `get_blocking_for_window(event_start, event_end, live_snapshot, ...)` — time-bounded with UTC correction |
+| `AI_SQL_Analyzer.knowledge_base.correlation` | `correlate_issues_by_time(issues, tolerance_minutes)` — union-find by time overlap; `find_historical_patterns(issue_type, job_name, event_start, ...)` — 4-query pattern search: (1) recurring same-job, (2) server-wide same-type, (3) time-of-day, (4) co-occurrence from `concurrent_issues` JSONB — returns 4-tuple, backward-safe to 3-tuple pre-migration; `build_correlation_context(issue_idx, group, all_issues)` — concurrent issue summary; `get_blocking_for_window(event_start, event_end, live_snapshot, ...)` — time-bounded with UTC correction |
 | `AI_SQL_Analyzer.utils.validation` | `querymetrics_has_jobname_column(conn)` — schema guard for Query Store integration |
 | `AI_SQL_Analyzer.detectors.index_pressure` | `get_index_pressure_evidence_sqlserver()`, `get_index_pressure_evidence_postgresql()`, `detect_index_pressure_pattern()`, `build_index_pressure_description()` — D9 Signal D |
 | `AI_SQL_Analyzer.detectors.pg_maintenance` | `get_pg_table_bloat_evidence()`, `detect_table_bloat_pattern()`, `build_table_bloat_description()` — D12; `get_pg_vacuum_lag_evidence()`, `detect_vacuum_lag_pattern()`, `build_vacuum_lag_description()` — D13 |
