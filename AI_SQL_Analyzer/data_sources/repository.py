@@ -530,8 +530,14 @@ def ingest_job_history(
             ON CONFLICT (target_id, instance_id) DO NOTHING;
             """,
             [
-                (target_id, r["job_name"], r["run_date"],
-                 r["duration_seconds"], r["status"], r["instance_id"])
+                (
+                    target_id,
+                    str(r["job_name"]),
+                    r["run_date"],
+                    int(r["duration_seconds"]) if r["duration_seconds"] is not None else None,
+                    str(r["status"]),
+                    int(r["instance_id"]),
+                )
                 for r in rows
             ],
         )
@@ -566,8 +572,15 @@ def ingest_query_metrics(
             ON CONFLICT DO NOTHING;
             """,
             [
-                (target_id, r["query_id"], r["execution_time"],
-                 r["duration_ms"], r["cpu_ms"], r["reads"], r["plan_id"])
+                (
+                    target_id,
+                    int(r["query_id"]),
+                    r["execution_time"],
+                    float(r["duration_ms"])  if r["duration_ms"]  is not None else None,
+                    float(r["cpu_ms"])       if r["cpu_ms"]       is not None else None,
+                    float(r["reads"])        if r["reads"]        is not None else None,
+                    int(r["plan_id"]),
+                )
                 for r in rows
             ],
         )

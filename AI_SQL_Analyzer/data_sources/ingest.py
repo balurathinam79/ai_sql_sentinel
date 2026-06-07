@@ -47,7 +47,15 @@ _MSDB_QUERY = """
 SELECT
     h.instance_id,
     j.name  AS job_name,
-    CAST(msdb.dbo.agent_datetime(h.run_date, h.run_time) AS DATETIME2(7)) AS run_date,
+    CAST(
+        CAST(h.run_date AS CHAR(8))
+        + ' '
+        + RIGHT('0' + CAST(h.run_time / 10000       AS VARCHAR), 2)
+        + ':'
+        + RIGHT('0' + CAST(h.run_time % 10000 / 100 AS VARCHAR), 2)
+        + ':'
+        + RIGHT('0' + CAST(h.run_time % 100         AS VARCHAR), 2)
+    AS DATETIME2(7)) AS run_date,
     (h.run_duration / 10000) * 3600
         + ((h.run_duration % 10000) / 100) * 60
         + (h.run_duration % 100) AS duration_seconds,
@@ -62,7 +70,15 @@ SELECT
 FROM msdb.dbo.sysjobhistory h
 JOIN msdb.dbo.sysjobs       j ON j.job_id = h.job_id
 WHERE h.step_id = 0
-  AND msdb.dbo.agent_datetime(h.run_date, h.run_time) > ?
+  AND CAST(
+        CAST(h.run_date AS CHAR(8))
+        + ' '
+        + RIGHT('0' + CAST(h.run_time / 10000       AS VARCHAR), 2)
+        + ':'
+        + RIGHT('0' + CAST(h.run_time % 10000 / 100 AS VARCHAR), 2)
+        + ':'
+        + RIGHT('0' + CAST(h.run_time % 100         AS VARCHAR), 2)
+      AS DATETIME2(7)) > ?
 """
 
 
@@ -105,10 +121,14 @@ def ingest_job_history(
         last_job = datetime.now(timezone.utc) - timedelta(days=7)
         set_watermark(target_id, _INGEST_JOB_SOURCE, last_job)
 
+    # pyodbc does not accept timezone-aware datetimes as query parameters.
+    # Strip tzinfo before passing to SQL Server — the value is always UTC.
+    last_job_naive = last_job.replace(tzinfo=None) if hasattr(last_job, 'tzinfo') and last_job.tzinfo else last_job
+
     # ── Read from SQL Server (read-only) ─────────────────────────────────────
     try:
         conn_target = connect_target_fn()
-        df          = pd.read_sql(_MSDB_QUERY, conn_target, params=[last_job])
+        df          = pd.read_sql(_MSDB_QUERY, conn_target, params=[last_job_naive])
         conn_target.close()
     except Exception as e:
         print(f"  JobHistory ingest: msdb query failed ({type(e).__name__}) — skipped")
@@ -125,11 +145,17 @@ def ingest_job_history(
 
     # ── Advance watermark ────────────────────────────────────────────────────
     if inserted > 0 and "run_date" in df.columns:
-        new_watermark = df["run_date"].max()
-        if hasattr(new_watermark, "to_pydatetime"):
-            new_watermark = new_watermark.to_pydatetime()
-        if new_watermark and new_watermark > last_job:
-            set_watermark(target_id, _INGEST_JOB_SOURCE, new_watermark)
+        try:
+            new_watermark = df["run_date"].max()
+            if hasattr(new_watermark, "to_pydatetime"):
+                new_watermark = new_watermark.to_pydatetime()
+            # Strip tzinfo — last_job_naive is naive; comparison requires same type
+            if hasattr(new_watermark, "tzinfo") and new_watermark.tzinfo is not None:
+                new_watermark = new_watermark.replace(tzinfo=None)
+            if new_watermark and new_watermark > last_job_naive:
+                set_watermark(target_id, _INGEST_JOB_SOURCE, new_watermark)
+        except Exception:
+            pass  # watermark advance failure is non-fatal
 
     print(f"  JobHistory ingest: {inserted} row(s) inserted")
     return inserted
@@ -147,7 +173,7 @@ FROM sys.database_query_store_options;
 _QS_QUERY = """
 SELECT
     q.query_id,
-    rs.last_execution_time                AS execution_time,
+    CAST(rs.last_execution_time AS DATETIME2(7)) AS execution_time,
     rs.avg_duration      / 1000.0         AS duration_ms,
     rs.avg_cpu_time      / 1000.0         AS cpu_ms,
     rs.avg_logical_io_reads               AS reads,
@@ -155,7 +181,7 @@ SELECT
 FROM sys.query_store_query         q
 JOIN sys.query_store_plan          p  ON q.query_id = p.query_id
 JOIN sys.query_store_runtime_stats rs ON p.plan_id  = rs.plan_id
-WHERE rs.last_execution_time > ?
+WHERE CAST(rs.last_execution_time AS DATETIME2(7)) > ?
   AND NOT EXISTS (
       SELECT 1 FROM sys.query_store_runtime_stats x
       WHERE x.plan_id = p.plan_id
@@ -191,6 +217,9 @@ def ingest_query_metrics(
         last_qs = datetime.now(timezone.utc) - timedelta(days=7)
         set_watermark(target_id, _INGEST_QS_SOURCE, last_qs)
 
+    # pyodbc does not accept timezone-aware datetimes as query parameters.
+    last_qs_naive = last_qs.replace(tzinfo=None) if hasattr(last_qs, 'tzinfo') and last_qs.tzinfo else last_qs
+
     # ── Query Store state guard ───────────────────────────────────────────────
     try:
         conn_target = connect_target_fn()
@@ -208,7 +237,7 @@ def ingest_query_metrics(
     # ── Read from SQL Server (read-only) ─────────────────────────────────────
     try:
         conn_target = connect_target_fn()
-        df          = pd.read_sql(_QS_QUERY, conn_target, params=[last_qs])
+        df          = pd.read_sql(_QS_QUERY, conn_target, params=[last_qs_naive])
         conn_target.close()
     except Exception as e:
         print(f"  QueryMetrics ingest: query failed ({type(e).__name__}) — skipped")
@@ -225,11 +254,17 @@ def ingest_query_metrics(
 
     # ── Advance watermark ────────────────────────────────────────────────────
     if inserted > 0 and "execution_time" in df.columns:
-        new_watermark = df["execution_time"].max()
-        if hasattr(new_watermark, "to_pydatetime"):
-            new_watermark = new_watermark.to_pydatetime()
-        if new_watermark and new_watermark > last_qs:
-            set_watermark(target_id, _INGEST_QS_SOURCE, new_watermark)
+        try:
+            new_watermark = df["execution_time"].max()
+            if hasattr(new_watermark, "to_pydatetime"):
+                new_watermark = new_watermark.to_pydatetime()
+            # Strip tzinfo — last_qs_naive is naive; comparison requires same type
+            if hasattr(new_watermark, "tzinfo") and new_watermark.tzinfo is not None:
+                new_watermark = new_watermark.replace(tzinfo=None)
+            if new_watermark and new_watermark > last_qs_naive:
+                set_watermark(target_id, _INGEST_QS_SOURCE, new_watermark)
+        except Exception:
+            pass  # watermark advance failure is non-fatal
 
     print(f"  QueryMetrics ingest: {inserted} row(s) inserted")
     return inserted

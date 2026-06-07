@@ -1215,6 +1215,7 @@ def _run_analysis_loop(
                     action="fired", suppression_reason=None, incident_id=incident_id,
                     confidence_score=0.0, severity_score=_get_severity_score(issue),
                 )
+        else:
             _init_ai_client()
             print("🤖  Asking AI to analyze...\n")
             analysis_text = analyze_with_ai(

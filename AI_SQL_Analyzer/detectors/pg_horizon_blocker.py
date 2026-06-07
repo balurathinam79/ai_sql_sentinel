@@ -229,13 +229,35 @@ def get_pg_horizon_blocker_evidence(ctx) -> dict[str, pd.DataFrame]:
     }])
 
     # ── Signal A: Stale replication slots pinning xmin/catalog_xmin ──────────
-    # Suppression: active slots with small WAL retention and no old catalog_xmin
-    # are excluded — they are keeping up and are not pinning a dangerous horizon.
-    # Note: NULL xmin is normal for physical slots and for logical slots that
-    # have not yet decoded any rows. The WHERE clause only fires when xmin or
-    # catalog_xmin is NOT NULL and old, so NULL slots are never surfaced.
+    # inactive_since was added in PostgreSQL 14. Neon poolers and some other
+    # connection proxies may not expose it even on PG 14+ backends.
+    # Rather than relying on server_version_num (which poolers can also mask),
+    # we check information_schema.columns directly — this works on every
+    # PostgreSQL version and every proxy/pooler without exception.
     try:
-        result["stale_slots"] = pd.read_sql("""
+        _col_check = pd.read_sql("""
+            SELECT 1 AS exists
+            FROM information_schema.columns
+            WHERE table_schema = 'pg_catalog'
+              AND table_name   = 'pg_replication_slots'
+              AND column_name  = 'inactive_since'
+            LIMIT 1;
+        """, conn)
+        _has_inactive_since = len(_col_check) > 0
+    except Exception:
+        _has_inactive_since = False
+
+    _inactive_cols = (
+        "inactive_since,\n"
+        "                EXTRACT(EPOCH FROM (NOW() - inactive_since))\n"
+        "                    / 3600                                    AS inactive_hours,"
+        if _has_inactive_since else
+        "NULL::timestamptz                             AS inactive_since,\n"
+        "                NULL::float                                   AS inactive_hours,"
+    )
+
+    try:
+        result["stale_slots"] = pd.read_sql(f"""
             SELECT
                 slot_name,
                 slot_type,
@@ -248,9 +270,7 @@ def get_pg_horizon_blocker_evidence(ctx) -> dict[str, pd.DataFrame]:
                      THEN age(xmin) ELSE NULL END             AS xmin_age,
                 CASE WHEN catalog_xmin IS NOT NULL
                      THEN age(catalog_xmin) ELSE NULL END     AS catalog_xmin_age,
-                inactive_since,
-                EXTRACT(EPOCH FROM (NOW() - inactive_since))
-                    / 3600                                    AS inactive_hours,
+                {_inactive_cols}
                 pg_wal_lsn_diff(
                     pg_current_wal_lsn(), restart_lsn
                 )                                             AS retained_wal_bytes,
@@ -291,6 +311,13 @@ def get_pg_horizon_blocker_evidence(ctx) -> dict[str, pd.DataFrame]:
     except Exception as e:
         print(f"  ⚠️  D15 Signal A (stale slots) skipped ({type(e).__name__}: {e})")
         result["stale_slots"] = pd.DataFrame()
+        # Roll back the aborted transaction so Signals B and C can still execute
+        # on the same connection. Without this, any query on an aborted psycopg2
+        # transaction raises InFailedSqlTransaction immediately.
+        try:
+            conn.rollback()
+        except Exception:
+            pass
 
     # ── Signal B: Forgotten prepared transactions ─────────────────────────────
     # max_prepared_transactions=0 (default) means this view is always empty —
@@ -326,6 +353,10 @@ def get_pg_horizon_blocker_evidence(ctx) -> dict[str, pd.DataFrame]:
     except Exception as e:
         print(f"  ⚠️  D15 Signal B (prepared xacts) skipped ({type(e).__name__}: {e})")
         result["prepared_xacts"] = pd.DataFrame()
+        try:
+            conn.rollback()
+        except Exception:
+            pass
 
     # ── Signal C: MultiXact ID exhaustion risk ────────────────────────────────
     # D13 tracks age(relfrozenxid). This tracks mxid_age(relminmxid) — the
@@ -359,6 +390,10 @@ def get_pg_horizon_blocker_evidence(ctx) -> dict[str, pd.DataFrame]:
     except Exception as e:
         print(f"  ⚠️  D15 Signal C (MXID exhaustion) skipped ({type(e).__name__}: {e})")
         result["mxid_risk_tables"] = pd.DataFrame()
+        try:
+            conn.rollback()
+        except Exception:
+            pass
 
     try:
         conn.close()
