@@ -1,0 +1,34 @@
+# ── Credentials — NEVER commit these ─────────────────────────────────────────
+.env
+*.env
+!.env.example          # .env.example IS committed — it contains no secrets
+
+# Plaintext secret files — should not exist; delete and rotate if found
+API_Key_Copy.txt
+Pwd_saved.txt
+*_secret*.txt
+*_password*.txt
+
+# ── Runtime logs — contain job names and token counts ────────────────────────
+ops_audit.log
+*.log
+
+# ── Python ───────────────────────────────────────────────────────────────────
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# ── Virtual environments ──────────────────────────────────────────────────────
+venv/
+.venv/
+env/
+.env.bak
+
+# ── OS / editor noise ────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp

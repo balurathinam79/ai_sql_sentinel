@@ -1,0 +1,1 @@
+"""Shared detector primitives (scaffold)."""

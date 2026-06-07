@@ -1,0 +1,77 @@
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# AI SQL Analyzer — Project Packaging
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+#
+# Usage (development — install from project root):
+#   pip install -e .
+#
+# Usage (normal — install dependencies only):
+#   pip install -r requirements.txt
+#
+# The entry point below means that after `pip install -e .` the command
+# `ai-sql-analyzer` becomes available on the PATH as an alias for
+# `python detect_issues.py`.  The packaged CLI module (AI_SQL_Analyzer/cli.py)
+# will become a full wrapper in a future release; for now it delegates to
+# detect_issues.py via the shim below.
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+[build-system]
+requires      = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.backends.legacy:build"
+
+[project]
+name            = "ai-sql-analyzer"
+version         = "3.9.0"
+description     = "Autonomous performance intelligence for SQL Server and PostgreSQL — AI-driven root-cause analysis for blocking, deadlocks, job slowdowns, resource pressure, tempdb, I/O saturation, query intelligence, table bloat, and vacuum lag."
+readme          = "README.md"
+license         = { file = "LICENSE" }
+requires-python = ">=3.10"
+
+keywords = ["sql-server", "postgresql", "performance", "monitoring", "ai", "llm", "dba", "root-cause-analysis"]
+
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: System Administrators",
+    "Intended Audience :: Developers",
+    "Topic :: Database",
+    "Topic :: System :: Monitoring",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Operating System :: OS Independent",
+]
+
+# Mirror requirements.txt — keep these in sync when adding dependencies
+dependencies = [
+    "python-dotenv>=1.0.0",
+    "pyodbc>=4.0.39",
+    "pandas>=2.0.0",
+    "psycopg2-binary>=2.9.0",
+    "sentence-transformers>=2.2.0",
+    "anthropic>=0.20.0",
+]
+
+[project.optional-dependencies]
+openai = ["openai>=1.10.0"]
+dev    = ["pytest>=7.0", "pytest-cov"]
+
+[project.scripts]
+# After `pip install -e .` this makes `ai-sql-analyzer` available on PATH.
+# The CLI module will become a full wrapper in a future release.
+ai-sql-analyzer = "AI_SQL_Analyzer.cli:main"
+
+[project.urls]
+Documentation = "https://github.com/your-org/ai-sql-analyzer/blob/main/README.md"
+"Issue Tracker" = "https://github.com/your-org/ai-sql-analyzer/issues"
+
+[tool.setuptools.packages.find]
+# Include the AI_SQL_Analyzer package and all sub-packages.
+# Excludes tests/, docs/, database/ from the installed package.
+where   = ["."]
+include = ["AI_SQL_Analyzer*"]
+exclude = ["tests*", "docs*", "database*"]
+
+[tool.setuptools.package-data]
+"AI_SQL_Analyzer" = ["py.typed"]

@@ -32,3 +32,8 @@ Thumbs.db
 .idea/
 .vscode/
 *.swp
+ai_sql_sentinel/.env
+ai_sql_sentinel/logs/
+ai_sql_sentinel/__pycache__/
+ai_sql_sentinel/*.log
+ai_sql_sentinel/**/__pycache__/
