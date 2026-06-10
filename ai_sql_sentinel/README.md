@@ -1637,3 +1637,21 @@ and table health (top 20 tables by dead tuple count — enables D12/D13 historic
 *532 tests · 13 SQL Server detectors · 12 PostgreSQL detectors · 37 runbooks · dual-engine · provider-agnostic AI · alert quality measured*  
 *Entry point: `python detect_issues.py --help`*  
 *Executive overview: `docs/AI_SQL_Analyzer_README.docx`*
+
+---
+
+## Disclaimer
+
+AI SQL Sentinel is provided for informational and diagnostic assistance only. All recommended actions produced by the tool should be reviewed and validated by a qualified database administrator before execution in any environment.
+
+The tool has not been tested against all database configurations, versions, or production workloads. Detection thresholds, runbook guidance, and AI-generated diagnoses reflect patterns observed during development and controlled validation scenarios. They may not be accurate or appropriate for every environment.
+
+The author accepts no responsibility for any actions taken based on the tool's output. Users are solely responsible for validating that any recommended action is safe and appropriate for their specific environment before executing it.
+
+---
+
+## License
+
+MIT License — Copyright (c) 2026 Balu Rathinam
+
+This software is provided "as is", without warranty of any kind. See the [LICENSE](LICENSE) file for full terms.
